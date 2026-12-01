@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt -r requirements-build.txt
+          python -m pip install -r requirements.txt -r requirements-build.txt -c requirements-lock.txt
 
       - name: Check onnx_asr preprocessors are installed
         shell: bash
