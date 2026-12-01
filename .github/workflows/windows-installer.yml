@@ -11,6 +11,16 @@ on:
         description: "Release version without a leading v (must match app/__init__.py)"
         required: true
         type: string
+      use_lock:
+        description: "Install dependencies pinned by requirements-lock.txt (false = newest, to reproduce unpinned builds)"
+        required: false
+        type: boolean
+        default: true
+      attach:
+        description: "Attach the installer to the draft release (false = test only, release untouched)"
+        required: false
+        type: boolean
+        default: true
   push:
     tags:
       # Glob, not regex. The version step rejects anything that is not MAJOR.MINOR or MAJOR.MINOR.PATCH.
@@ -66,7 +76,12 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt -r requirements-build.txt -c requirements-lock.txt
+          if [ "${{ github.event.inputs.use_lock }}" = "false" ]; then
+            python -m pip install -r requirements.txt -r requirements-build.txt
+          else
+            python -m pip install -r requirements.txt -r requirements-build.txt -c requirements-lock.txt
+          fi
+          python -m pip freeze > ci-logs-freeze.txt
 
       - name: Check onnx_asr preprocessors are installed
         shell: bash
@@ -153,6 +168,48 @@ jobs:
             python scripts/ci_setup_size.py "$dst" | sed 's/^/- /'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Install the setup silently and check the installed app
+        shell: pwsh
+        env:
+          RAPID_SCRIBE_REQUIRE_FROZEN: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path ci-logs | Out-Null
+          Copy-Item ci-logs-freeze.txt ci-logs\pip-freeze.txt -ErrorAction SilentlyContinue
+          $setup = (Resolve-Path "installer_output\Rapid.Scribe.v${{ steps.ver.outputs.version }}-Setup.exe").Path
+          $installLog = Join-Path (Get-Location) "ci-logs\install.log"
+          $p = Start-Process -FilePath $setup -ArgumentList @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/LOG=$installLog") -PassThru -Wait
+          Write-Host "installer exit $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "installer failed: $($p.ExitCode)" }
+          $dir = Join-Path ${env:ProgramFiles} "Rapid Scribe"
+          $exe = Join-Path $dir "Rapid Scribe.exe"
+          Get-ChildItem $dir | Select-Object -First 15 | Format-Table Name,Length | Out-String | Write-Host
+          if (-not (Test-Path -LiteralPath $exe)) { throw "installed exe missing: $exe" }
+          $log = Join-Path (Get-Location) "ci-logs\installed-smoke.txt"
+          $proc = Start-Process -FilePath $exe -ArgumentList @("--frozen-smoke", $log) -PassThru
+          if (-not $proc.WaitForExit(180000)) { try { $proc.Kill() } catch { }; throw "installed smoke hung" }
+          if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Write-Host }
+          if ($proc.ExitCode -ne 0) { throw "installed smoke failed: $($proc.ExitCode)" }
+
+      - name: Launch the installed GUI and confirm it stays up
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $exe = Join-Path ${env:ProgramFiles} "Rapid Scribe\Rapid Scribe.exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($proc.HasExited) {
+            $msg = "GUI exited early with code $($proc.ExitCode)"
+          } else {
+            $msg = "GUI still running after 15s"
+            try { $proc.Kill() } catch { }
+          }
+          Write-Host $msg
+          "- Installed GUI launch: $msg" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $diag = Join-Path $env:APPDATA "Meetings\diagnostic.log"
+          if (Test-Path $diag) { Copy-Item $diag ci-logs\app-diagnostic.log }
+          if ($proc.HasExited) { exit 1 }
+
       - name: Upload setup and PyInstaller logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -164,6 +221,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Attach to draft release
+        if: github.event.inputs.attach != 'false'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
