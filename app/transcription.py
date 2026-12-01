@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .settings import DEFAULT_TRANSCRIPTION_MODEL, load_settings
 from .diagnostic import write as diag
+from .transcript_join import repair_asr_text
 
 # Single default: used for dropdown default and for "Install model" (recommended model).
 PARAKEET_MODEL = DEFAULT_TRANSCRIPTION_MODEL
@@ -611,8 +612,9 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                     gap = (now - last_emit_time) if last_emit_time > 0 else 0.0
                     last_emit_time = now
                     # Emit a (text, gap_seconds) tuple so the UI can join chunks intelligently.
-                    text_queue.put_nowait((text.strip(), gap))
-                    diag("transcription_ok", path=path, text_len=len(text.strip()), gap=round(gap, 2))
+                    text = repair_asr_text(text.strip())
+                    text_queue.put_nowait((text, gap))
+                    diag("transcription_ok", path=path, text_len=len(text), gap=round(gap, 2))
                 else:
                     diag("transcription_empty", path=path)
             except Exception as e:

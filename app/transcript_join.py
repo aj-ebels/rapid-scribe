@@ -1,6 +1,16 @@
 """
 Join streaming ASR segments the same way the GUI does (space vs paragraph breaks).
 """
+import re
+
+# onnx-asr's detokenizer drops a space unless a word boundary follows it, so
+# " $600" decodes as "$600" glued to the previous word. Restore that space.
+_MISSING_CURRENCY_SPACE = re.compile(r"(?<=[A-Za-z0-9])(?=[$€£¥]\d)")
+
+
+def repair_asr_text(text):
+    """Fix known ASR decode artifacts (currently: missing space before a currency amount)."""
+    return _MISSING_CURRENCY_SPACE.sub(" ", text)
 
 
 def join_transcription_items(

@@ -20,3 +20,10 @@ def test_join_space_within_paragraph():
         paragraph_gap_sec=6.0,
     )
     assert text == "hello world"
+
+
+def test_repair_asr_text_restores_space_before_currency():
+    from app.transcript_join import repair_asr_text
+    assert repair_asr_text("it's one job it's$600,000 Job") == "it's one job it's $600,000 Job"
+    assert repair_asr_text("costs 5$ and $5 and ($5)") == "costs 5$ and $5 and ($5)"
+    assert repair_asr_text("a€20 b£3") == "a €20 b £3"
