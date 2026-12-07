@@ -138,8 +138,8 @@ def test_loopback_error_reopens(monkeypatch):
 def test_info_named_skips_mme_duplicate_and_uses_wasapi(monkeypatch):
     AudioMixer = _mixer(monkeypatch)
     devices = [
-        {"index": 1, "name": "USB Mic", "hostApi": 0},
-        {"index": 8, "name": "USB Mic", "hostApi": 2},
+        {"index": 1, "name": "USB Mic", "hostApi": 0, "maxInputChannels": 1},
+        {"index": 8, "name": "USB Mic", "hostApi": 2, "maxInputChannels": 1},
     ]
 
     class Host:

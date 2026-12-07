@@ -7,6 +7,7 @@ import multiprocessing
 import sys
 import queue
 import threading
+import time
 import webbrowser
 from datetime import date, datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ from .recording_route import (
 )
 from . import dev_config as _dev_cfg
 from .audio_leveler import AudioLevelerConfig
+from .capture_health import capture_notice
 from .devices import list_audio_devices, list_loopback_devices, get_default_monitor_device, get_effective_audio_device
 from .prompts import load_prompts, add_prompt, update_prompt, delete_prompt, get_prompt_by_id, TRANSCRIPT_PLACEHOLDER, MANUAL_NOTES_PLACEHOLDER
 from .transcription import (
@@ -458,9 +460,11 @@ def poll_text_queue(app, generation=None):
             except Exception:
                 pass
     if app.running:
+        update_capture_notice(app)
         gen = getattr(app, "_poll_generation", None)
         app.root.after(50, lambda g=gen: poll_text_queue(app, g))
     else:
+        show_capture_notice(app, None)
         # Last poll of this recording. Drop the binding so a later switch
         # cannot keep routing text at a meeting the user has stopped.
         app.recording_meeting_id = None
@@ -469,6 +473,73 @@ def poll_text_queue(app, generation=None):
                 app.volume_bar.set(0)
             except Exception:
                 pass
+
+
+CAPTURE_NOTICE_POLL_SEC = 0.5
+CAPTURE_NOTICE_COLORS = {
+    "warn": {"bg": ("#FFF4E5", "#3A2A10"), "fg": ("#7A4A00", "#F5C97A")},
+    "info": {"bg": ("#E8F0FE", "#17263F"), "fg": ("#1A3F8F", "#A9C4FF")},
+}
+
+
+def update_capture_notice(app, now=None):
+    """Show or hide the recording banner from the mixer's capture health (every 0.5 s)."""
+    now = time.monotonic() if now is None else now
+    if now - getattr(app, "_capture_notice_checked", float("-inf")) < CAPTURE_NOTICE_POLL_SEC:
+        return
+    app._capture_notice_checked = now
+    notice = None
+    mixer = getattr(app, "mixer", None)
+    if getattr(app, "running", False) and mixer is not None and hasattr(mixer, "health_snapshot"):
+        try:
+            notice = capture_notice(mixer.health_snapshot())
+        except Exception:
+            notice = None
+    show_capture_notice(app, notice)
+
+
+def show_capture_notice(app, notice, force=False):
+    """notice is (kind, text) from capture_notice, or None to hide. Hidden in incognito."""
+    prev = getattr(app, "_capture_notice", None)
+    if notice == prev and not force:
+        return
+    app._capture_notice = notice
+    prev_kind = prev[0] if prev else None
+    kind = notice[0] if notice else None
+    if kind != prev_kind:
+        if notice:
+            diag("capture_notice", kind=kind, text=notice[1])
+        else:
+            diag("capture_notice_cleared", kind=prev_kind)
+    frame = getattr(app, "capture_notice_frame", None)
+    if frame is None:
+        return
+    try:
+        if notice is None or is_discreet(getattr(app, "settings", None)):
+            frame.pack_forget()
+            return
+        colors = CAPTURE_NOTICE_COLORS.get(kind, CAPTURE_NOTICE_COLORS["warn"])
+        frame.configure(fg_color=colors["bg"])
+        app.capture_notice_label.configure(text=notice[1], text_color=colors["fg"])
+        if not frame.winfo_ismapped():
+            frame.pack(after=app._header_frame, fill="x", pady=(0, 12))
+    except Exception:
+        pass
+
+
+def reconnect_audio(app):
+    """Reconnect audio button: reopen both capture devices now."""
+    mixer = getattr(app, "mixer", None)
+    if mixer is None or not hasattr(mixer, "request_reconnect"):
+        return
+    diag("user_reconnect_clicked")
+    mixer.request_reconnect()
+    label = getattr(app, "capture_notice_label", None)
+    if label is not None:
+        try:
+            label.configure(text="Reconnecting audio…")
+        except Exception:
+            pass
 
 
 def _level_monitor_worker(device_index, level_queue, stop_event):
@@ -1379,6 +1450,30 @@ def main(splash_window=None):
     header = ctk.CTkFrame(main_content, fg_color=COLORS["header"], corner_radius=UI_RADIUS, height=_header_height)
     header.pack(fill="x", pady=(0, UI_PAD))
     header.pack_propagate(False)
+    app._header_frame = header
+    # Recording banner (device switched / no audio). Packed under the header only while shown.
+    app.capture_notice_frame = ctk.CTkFrame(main_content, corner_radius=UI_RADIUS, fg_color=CAPTURE_NOTICE_COLORS["warn"]["bg"])
+    app.capture_notice_label = ctk.CTkLabel(
+        app.capture_notice_frame,
+        text="",
+        anchor="w",
+        justify="left",
+        wraplength=620,
+        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
+    )
+    app.capture_notice_label.pack(side="left", fill="x", expand=True, padx=UI_PAD, pady=8)
+    ctk.CTkButton(
+        app.capture_notice_frame,
+        text="Reconnect audio",
+        width=130,
+        height=28,
+        corner_radius=UI_RADIUS,
+        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
+        fg_color=COLORS["secondary_fg"],
+        hover_color=COLORS["secondary_hover"],
+        command=lambda: reconnect_audio(app),
+    ).pack(side="right", padx=UI_PAD, pady=8)
+    app._capture_notice = None
     app.status_var = ctk.StringVar(value="Checking…")
     ctk.CTkLabel(header, textvariable=app.status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left", padx=UI_PAD_LG, pady=UI_PAD)
     app.model_status_var = ctk.StringVar(value="Transcription model: Checking…")
@@ -1455,6 +1550,7 @@ def main(splash_window=None):
         discreet = is_discreet(getattr(app, "settings", None))
         running = bool(getattr(app, "running", False))
         _set_volume_meter_visible(volume_meter_visible(getattr(app, "settings", None)))
+        show_capture_notice(app, getattr(app, "_capture_notice", None) if running else None, force=True)
         if discreet or not running:
             _clear_transcript_pulse(app)
         elif getattr(app, "_transcript_pulse_id", None) is None:
