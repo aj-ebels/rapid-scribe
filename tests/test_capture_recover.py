@@ -154,3 +154,37 @@ def test_info_named_skips_mme_duplicate_and_uses_wasapi(monkeypatch):
 
     mixer = AudioMixer(sample_rate=48000)
     assert mixer._info_named(Host(), "USB Mic", 2)["index"] == 8
+
+
+def test_persistent_loopback_errors_are_logged_sparingly(monkeypatch):
+    """A broken loopback during the reopen cooldown fails every block; log 1st and every 5th."""
+    AudioMixer = _mixer(monkeypatch)
+    import app.audio_mixer as audio_mixer
+    lines = []
+    monkeypatch.setattr(audio_mixer, "diag", lambda *p, **kw: lines.append((p[0], kw)))
+    monkeypatch.setattr(AudioMixer, "_reopen_streams", lambda self, reason="read_error": False)
+    blocks = {"n": 0}
+
+    class Mic:
+        def get_read_available(self):
+            return 4096
+
+        def read(self, n, exception_on_overflow=False):
+            blocks["n"] += 1
+            if blocks["n"] == 12:
+                mixer._running = False
+            return b"\x00\x00" * n
+
+    class Loop:
+        def get_read_available(self):
+            return -9999
+
+    mixer = AudioMixer(sample_rate=48000, frames_per_read=4096)
+    mixer._running = True
+    mixer._mic_stream = Mic()
+    mixer._loopback_stream = Loop()
+    mixer._mic_sample_rate = 48000
+    mixer._loopback_sample_rate = 48000
+    mixer._run_capture()
+    counts = [kw["count"] for event, kw in lines if event == "capture_read_error"]
+    assert counts == [1, 5, 10]

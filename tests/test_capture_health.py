@@ -4,7 +4,7 @@ import queue
 import numpy as np
 
 from app import capture, capture_health, chunk_recorder, diagnostic, gui
-from app.capture_health import SILENCE_WARN_SEC, CaptureHealth, capture_notice
+from app.capture_health import NOTICE_INFO, NOTICE_WARN, SILENCE_WARN_SEC, CaptureHealth, capture_notice
 
 JABRA = "Echo Cancelling Speakerphone (2- Jabra Speak 750)"
 SURFACE_MIC = "Surface Stereo Microphones (8- SoundWire Audio)"
@@ -20,11 +20,15 @@ class Clock:
 
 
 def _run(health, clock, seconds, mic, loop, needed=4096, got=4096):
-    """Feed ~0.085 s blocks (4096 frames at 48 kHz)."""
+    """Feed ~0.085 s blocks (4096 frames at 48 kHz). Returns the minute stats it produced."""
+    beats = []
     end = clock.t + seconds
     while clock.t < end:
         clock.t += 0.085
-        health.observe(mic, loop, needed, got)
+        beat = health.observe(mic, loop, needed, got)
+        if beat is not None:
+            beats.append(beat)
+    return beats
 
 
 def test_field_incident_warns_about_call_audio_not_the_mic():
@@ -32,23 +36,22 @@ def test_field_incident_warns_about_call_audio_not_the_mic():
     clock = Clock()
     h = CaptureHealth(clock=clock)
     h.set_devices(JABRA, JABRA + " [Loopback]")
-    _run(h, clock, 60, mic=0.02, loop=0.06)
+    [beat] = _run(h, clock, 60, mic=0.02, loop=0.06)
     assert capture_notice(h.snapshot()) is None
-    assert h.heartbeat()["loop_fill_pct"] == 0.0
+    assert beat["loop_fill_pct"] == 0.0
 
     assert h.note_reopen("read_error", SURFACE_MIC, SURFACE_LOOP) is True
     kind, text = capture_notice(h.snapshot())
-    assert kind == "info"
+    assert kind == NOTICE_INFO
     assert "Surface Omnisonic Speakers" in text and "[Loopback]" not in text
 
-    _run(h, clock, SILENCE_WARN_SEC + 1, mic=0.0015, loop=0.0, got=0)
+    [beat] = _run(h, clock, SILENCE_WARN_SEC + 1, mic=0.0015, loop=0.0, got=0)
     kind, text = capture_notice(h.snapshot())
-    assert kind == "warn"
+    assert kind == NOTICE_WARN
     assert "No call audio from Surface Omnisonic Speakers" in text
     assert "1 minute" in text
 
-    beat = h.heartbeat()
-    assert beat["loop_fill_pct"] > 50  # loopback delivered (almost) nothing
+    assert beat["loop_fill_pct"] == 100.0
     assert beat["loop_db"] < -100
     assert -60 < beat["mic_db"] < -50
     assert beat["reopens"] == 1
@@ -68,7 +71,7 @@ def test_everything_silent_names_both_devices():
     h.set_devices(SURFACE_MIC, SURFACE_LOOP)
     _run(h, clock, SILENCE_WARN_SEC * 3, mic=0.0, loop=0.0)
     kind, text = capture_notice(h.snapshot())
-    assert kind == "warn"
+    assert kind == NOTICE_WARN
     assert SURFACE_MIC in text and "3 minutes" in text
 
 
@@ -89,20 +92,15 @@ def test_device_notice_fades():
     assert capture_notice(h.snapshot()) is None
 
 
-def test_heartbeat_once_a_minute_and_summary():
+def test_minute_stats_once_a_minute_and_summary():
     clock = Clock()
     h = CaptureHealth(clock=clock)
-    _run(h, clock, 30, mic=0.02, loop=0.05)
-    assert h.heartbeat() is None
-    _run(h, clock, 31, mic=0.02, loop=0.0)
-    assert h.heartbeat() is not None
-    assert h.heartbeat() is None
+    assert _run(h, clock, 30, mic=0.02, loop=0.05) == []
+    assert len(_run(h, clock, 31, mic=0.02, loop=0.0)) == 1
     s = h.summary()
     assert s["duration_sec"] == 61
     assert 29 <= s["loop_silent_sec"] <= 32
 
-
-# --- GUI banner ---------------------------------------------------------------
 
 class _Mixer:
     def __init__(self, snap):
@@ -165,7 +163,7 @@ def test_banner_shows_hides_and_logs_once_per_kind(monkeypatch):
     assert app.capture_notice_frame.mapped
     assert "No call audio" in app.capture_notice_label.text
 
-    app.mixer.snap = _silent_snap(130)  # text changes ("2 minutes"), kind does not
+    app.mixer.snap = _silent_snap(130)
     gui.update_capture_notice(app, now=2.0)
     assert "2 minutes" in app.capture_notice_label.text
     assert lines == ["capture_notice"]
@@ -204,8 +202,6 @@ def test_reconnect_button_asks_the_mixer(monkeypatch):
     assert app.capture_notice_label.text == "Reconnecting audio…"
 
 
-# --- Log lines ----------------------------------------------------------------
-
 def test_chunk_log_has_separate_mic_and_loopback_levels(monkeypatch, tmp_path):
     lines = []
     monkeypatch.setattr(chunk_recorder, "diag", lambda *p, **kw: lines.append((p[0], kw)))
@@ -233,8 +229,14 @@ def test_dropped_chunk_is_logged_and_deleted(monkeypatch, tmp_path):
     assert not wav.exists()
 
 
-def test_start_line_says_which_version_wrote_the_log():
-    details = diagnostic._start_details()
+def test_start_line_says_which_version_wrote_the_log(monkeypatch, tmp_path):
+    log_path = tmp_path / "diagnostic.log"
+    monkeypatch.setenv("MEETINGS_DEBUG", "1")
+    monkeypatch.setattr(diagnostic, "_get_log_path", lambda: log_path)
+    monkeypatch.setattr(diagnostic, "_ready", False)
+    diagnostic.init()
+    line = log_path.read_text(encoding="utf-8")
     from app import __version__
-    assert details["version"] == __version__
-    assert details["os"]
+    assert "| --- start " in line
+    assert "version=%r" % __version__ in line
+    assert " os='" in line

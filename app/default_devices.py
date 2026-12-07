@@ -47,6 +47,10 @@ class RouteState:
     default_mic: Endpoint | None
     default_speakers: Endpoint | None
 
+    @property
+    def ids(self):
+        return (self.mic.id if self.mic else None, self.speakers.id if self.speakers else None)
+
 
 class HomeFollower:
     """Decide which endpoint a side that follows the Windows default should use."""
@@ -72,10 +76,6 @@ class HomeFollower:
             self.home = default
         return self.home
 
-
-# ---------------------------------------------------------------------------
-# Core Audio (MMDevice API) through ctypes. Windows only; used from one thread.
-# ---------------------------------------------------------------------------
 
 class _GUID(ctypes.Structure):
     _fields_ = [

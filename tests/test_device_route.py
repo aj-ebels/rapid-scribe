@@ -33,8 +33,6 @@ def diag_lines(monkeypatch):
     return lines
 
 
-# --- HomeFollower ------------------------------------------------------------
-
 def test_follows_the_fallback_while_home_is_gone():
     f = HomeFollower(JABRA_SPK)
     assert f.observe(SURF_SPK, home_active=False) == SURF_SPK
@@ -56,7 +54,6 @@ def test_a_default_change_while_home_is_present_is_the_persons_choice():
     f = HomeFollower(JABRA_SPK)
     assert f.observe(DESK_SPK, home_active=True) == DESK_SPK
     assert f.home == DESK_SPK
-    # And it sticks: the old home coming and going no longer matters.
     assert f.observe(DESK_SPK, home_active=True) == DESK_SPK
 
 
@@ -65,8 +62,6 @@ def test_no_home_adopts_the_first_default():
     assert f.observe(SURF_MIC, home_active=False) == SURF_MIC
     assert f.home == SURF_MIC
 
-
-# --- DefaultDeviceWatcher.poll ----------------------------------------------
 
 class FakeReader:
     def __init__(self):
@@ -99,7 +94,6 @@ def test_watcher_replays_the_field_incident(diag_lines):
     w.poll(reader)
     assert (w.state.mic, w.state.speakers) == (SURF_MIC, SURF_SPK)
 
-    # Jabra reconnects; Windows keeps the Surface as default.
     reader.active |= {JABRA_MIC.id, JABRA_SPK.id}
     w.poll(reader)
     assert (w.state.mic, w.state.speakers) == (JABRA_MIC, JABRA_SPK)
@@ -149,12 +143,9 @@ def test_core_audio_reader_refuses_off_windows():
         default_devices.CoreAudioReader()
 
 
-# --- AudioMixer: reopen onto the right device ---------------------------------
-
 WASAPI = 2
 WORLD = {
     "devices": [
-        # Speaker first: same name as the mic, cannot record. Must never be opened as the mic.
         {"index": 0, "name": JABRA, "hostApi": WASAPI, "maxInputChannels": 0, "defaultSampleRate": 48000},
         {"index": 1, "name": JABRA, "hostApi": WASAPI, "maxInputChannels": 1, "defaultSampleRate": 48000},
         {"index": 2, "name": SURFACE_SPK, "hostApi": WASAPI, "maxInputChannels": 0, "defaultSampleRate": 48000},
@@ -229,12 +220,12 @@ class _Watcher:
 
 def test_home_back_reopens_onto_the_jabra_by_name(mixer):
     mixer._watcher = _Watcher(RouteState(1, SURF_MIC, SURF_SPK, SURF_MIC, SURF_SPK))
-    mixer._check_route()  # adopts what is open
+    mixer._check_route()
     assert WORLD["opened"] == []
 
     mixer._watcher.state = RouteState(2, JABRA_MIC, JABRA_SPK, SURF_MIC, SURF_SPK)
     mixer._check_route()
-    assert sorted(WORLD["opened"]) == [1, 4]  # Jabra mic (not its same-named speaker) and Jabra loopback
+    assert sorted(WORLD["opened"]) == [1, 4], "expected the Jabra mic (1), not its same-named speaker (0), and its loopback (4)"
     assert mixer._route_open == (JABRA_MIC.id, JABRA_SPK.id)
     event, kw = [line for line in mixer.diag_lines if line[0] == "capture_reopened"][-1]
     assert kw["reason"] == "device_route"
@@ -243,7 +234,6 @@ def test_home_back_reopens_onto_the_jabra_by_name(mixer):
     assert kw["prev_loopback"] == SURFACE_SPK + " [Loopback]"
     assert mixer.health.snapshot()["last_reopen"]["changed"] is True
 
-    # Nothing new: no further reopen.
     WORLD["opened"] = []
     mixer._check_route()
     assert WORLD["opened"] == []

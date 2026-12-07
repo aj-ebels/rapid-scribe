@@ -48,7 +48,7 @@ from .recording_route import (
 )
 from . import dev_config as _dev_cfg
 from .audio_leveler import AudioLevelerConfig
-from .capture_health import capture_notice
+from .capture_health import NOTICE_INFO, NOTICE_WARN, capture_notice
 from .devices import list_audio_devices, list_loopback_devices, get_default_monitor_device, get_effective_audio_device
 from .prompts import load_prompts, add_prompt, update_prompt, delete_prompt, get_prompt_by_id, TRANSCRIPT_PLACEHOLDER, MANUAL_NOTES_PLACEHOLDER
 from .transcription import (
@@ -477,8 +477,8 @@ def poll_text_queue(app, generation=None):
 
 CAPTURE_NOTICE_POLL_SEC = 0.5
 CAPTURE_NOTICE_COLORS = {
-    "warn": {"bg": ("#FFF4E5", "#3A2A10"), "fg": ("#7A4A00", "#F5C97A")},
-    "info": {"bg": ("#E8F0FE", "#17263F"), "fg": ("#1A3F8F", "#A9C4FF")},
+    NOTICE_WARN: {"bg": ("#FFF4E5", "#3A2A10"), "fg": ("#7A4A00", "#F5C97A")},
+    NOTICE_INFO: {"bg": ("#E8F0FE", "#17263F"), "fg": ("#1A3F8F", "#A9C4FF")},
 }
 
 
@@ -518,7 +518,7 @@ def show_capture_notice(app, notice, force=False):
         if notice is None or is_discreet(getattr(app, "settings", None)):
             frame.pack_forget()
             return
-        colors = CAPTURE_NOTICE_COLORS.get(kind, CAPTURE_NOTICE_COLORS["warn"])
+        colors = CAPTURE_NOTICE_COLORS[kind]
         frame.configure(fg_color=colors["bg"])
         app.capture_notice_label.configure(text=notice[1], text_color=colors["fg"])
         if not frame.winfo_ismapped():
@@ -1451,8 +1451,7 @@ def main(splash_window=None):
     header.pack(fill="x", pady=(0, UI_PAD))
     header.pack_propagate(False)
     app._header_frame = header
-    # Recording banner (device switched / no audio). Packed under the header only while shown.
-    app.capture_notice_frame = ctk.CTkFrame(main_content, corner_radius=UI_RADIUS, fg_color=CAPTURE_NOTICE_COLORS["warn"]["bg"])
+    app.capture_notice_frame = ctk.CTkFrame(main_content, corner_radius=UI_RADIUS, fg_color=CAPTURE_NOTICE_COLORS[NOTICE_WARN]["bg"])
     app.capture_notice_label = ctk.CTkLabel(
         app.capture_notice_frame,
         text="",

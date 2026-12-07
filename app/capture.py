@@ -526,7 +526,6 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
 
 def meeting_chunk_ready(app, wav_path: str, rms: float = None):
     """Callback from ChunkRecorder (in-process Meeting mode): queue WAV path and RMS for transcription."""
-    # chunk_flushed already logged this chunk; only a drop needs its own line.
     try:
         app.chunk_queue.put_nowait((wav_path, rms) if rms is not None else wav_path)
     except queue.Full:

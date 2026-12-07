@@ -87,7 +87,6 @@ class AudioMixerSD:
         self._loopback_target = None  # {"backend": "portaudio", "index"} or {"backend": "pulse", "source"}
         self._mic_read_errors = 0
         self._last_reopen_attempt = 0.0
-        self._last_loopback_short = 0
         self._reconnect_requested = False
         self._mic_name = ""
         self._loopback_name = ""
@@ -158,7 +157,6 @@ class AudioMixerSD:
             self._loopback_buffer_samples -= take
         if self._loopback_buffer_samples < 0:
             self._loopback_buffer_samples = 0
-        self._last_loopback_short = n_samples - written
         return out
 
     def _open_streams(self):
@@ -283,14 +281,9 @@ class AudioMixerSD:
             n_loopback_needed = int(round(n_mic * self._loopback_sample_rate / self._mic_sample_rate))
             if n_loopback_needed <= 0:
                 n_loopback_needed = n_mic
+            loopback_got = min(n_loopback_needed, self._loopback_buffer_samples)
             loopback_chunk = self._consume_loopback_chunk(n_loopback_needed)
-            self.health.observe(
-                mic_rms_raw,
-                _rms32(loopback_chunk),
-                n_loopback_needed,
-                n_loopback_needed - self._last_loopback_short,
-            )
-            beat = self.health.heartbeat()
+            beat = self.health.observe(mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got)
             if beat is not None:
                 diag("capture_stats", **beat)
 

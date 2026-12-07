@@ -15,7 +15,7 @@ from collections import deque
 import numpy as np
 from scipy.signal import resample
 from .audio_leveler import AudioLeveler, AudioLevelerConfig
-from .capture_health import CaptureHealth
+from .capture_health import LOOPBACK_SUFFIX, CaptureHealth
 from .default_devices import DefaultDeviceWatcher
 from .diagnostic import write as diag
 
@@ -26,7 +26,6 @@ MAX_LOOPBACK_BUF_SAMPLES = 240000
 STREAM_REOPEN_COOLDOWN_SEC = 2.0
 MIC_ERROR_REOPEN_THRESHOLD = 5
 MIC_STALL_SEC = 3.0
-# While a device is gone, reopen is retried every couple of seconds; log 1 attempt in this many.
 REOPEN_FAIL_LOG_EVERY = 15
 
 try:
@@ -102,9 +101,7 @@ class AudioMixer:
         self._reopen_failures = 0
         self._last_error = None
         self._last_block_at = None
-        self._last_loopback_short = 0
         self._reconnect_requested = False
-        # Following the Windows default: the watcher says where each side belongs.
         self._watcher = None
         self._route_seen = None
         self._route_open = None
@@ -175,7 +172,6 @@ class AudioMixer:
             self._loopback_buffer_samples -= take
         if self._loopback_buffer_samples < 0:
             self._loopback_buffer_samples = 0
-        self._last_loopback_short = n_samples - written
         return out
 
     def _info_named(self, p, name, host_api):
@@ -309,7 +305,7 @@ class AudioMixer:
             if self._follow_loopback_default and st.speakers and (
                 st.default_speakers is None or st.speakers.id != st.default_speakers.id
             ):
-                loop_route = st.speakers.name + " [Loopback]"
+                loop_route = st.speakers.name + LOOPBACK_SUFFIX
         return st, mic_route, loop_route
 
     def _reopen_streams(self, reason: str = "read_error") -> bool:
@@ -372,7 +368,7 @@ class AudioMixer:
             self._mic_read_errors = 0
             self._loop_read_errors = 0
             if st is not None:
-                self._route_open = (st.mic.id if st.mic else None, st.speakers.id if st.speakers else None)
+                self._route_open = st.ids
             failed_attempts, self._reopen_failures = self._reopen_failures, 0
             trigger, self._last_error = self._last_error, None
             changed = self.health.note_reopen(reason, self._mic_name, self._loopback_name)
@@ -412,15 +408,28 @@ class AudioMixer:
         st = w.state if w is not None else None
         if st is None or st.seq == self._route_seen:
             return
-        want = (st.mic.id if st.mic else None, st.speakers.id if st.speakers else None)
         if self._route_open is None:
-            self._route_open = want
+            self._route_open = st.ids
             self._route_seen = st.seq
             return
-        if any(w_id is not None and w_id != o_id for w_id, o_id in zip(want, self._route_open)):
+        if any(want is not None and want != have for want, have in zip(st.ids, self._route_open)):
             if not self._reopen_streams("device_route"):
-                return  # cooldown or failure: look again on the next block
+                return
         self._route_seen = st.seq
+
+    def _note_read_error(self, side, device, count, e) -> bool:
+        """Log the 1st and every MIC_ERROR_REOPEN_THRESHOLD-th failure. True for a PortAudio stream error."""
+        self.health.note_read_error()
+        if count == 1 or count % MIC_ERROR_REOPEN_THRESHOLD == 0:
+            log.warning("%s read failed (%d): %s", side.capitalize(), count, e)
+            diag(
+                "capture_read_error",
+                side=side,
+                device=device,
+                error="%s: %s" % (type(e).__name__, e),
+                count=count,
+            )
+        return isinstance(e, OSError) and e.errno is not None and e.errno < 0
 
     def set_stereo_callback(self, callback):
         """Set callable(stereo_frames: np.ndarray) invoked from capture thread for each block."""
@@ -491,17 +500,7 @@ class AudioMixer:
                 if not self._running:
                     break
                 self._mic_read_errors += 1
-                self.health.note_read_error()
-                stream_err = isinstance(e, OSError) and e.errno is not None and e.errno < 0
-                if stream_err or self._mic_read_errors == 1 or self._mic_read_errors % MIC_ERROR_REOPEN_THRESHOLD == 0:
-                    log.warning("Mic read failed (%d): %s", self._mic_read_errors, e)
-                    diag(
-                        "capture_read_error",
-                        side="mic",
-                        device=self._mic_name,
-                        error="%s: %s" % (type(e).__name__, e),
-                        count=self._mic_read_errors,
-                    )
+                stream_err = self._note_read_error("mic", self._mic_name, self._mic_read_errors, e)
                 self._last_error = "mic: %s: %s" % (type(e).__name__, e)
                 if stream_err or self._mic_read_errors >= MIC_ERROR_REOPEN_THRESHOLD:
                     self._reopen_streams()
@@ -536,17 +535,7 @@ class AudioMixer:
                 self._loop_read_errors = 0
             except Exception as e:
                 self._loop_read_errors += 1
-                self.health.note_read_error()
-                stream_err = isinstance(e, OSError) and e.errno is not None and e.errno < 0
-                if stream_err or self._loop_read_errors == 1 or self._loop_read_errors % MIC_ERROR_REOPEN_THRESHOLD == 0:
-                    log.warning("Loopback read failed (%d): %s", self._loop_read_errors, e)
-                    diag(
-                        "capture_read_error",
-                        side="loopback",
-                        device=self._loopback_name,
-                        error="%s: %s" % (type(e).__name__, e),
-                        count=self._loop_read_errors,
-                    )
+                stream_err = self._note_read_error("loopback", self._loopback_name, self._loop_read_errors, e)
                 if stream_err or self._loop_read_errors >= MIC_ERROR_REOPEN_THRESHOLD:
                     self._last_error = "loopback: %s: %s" % (type(e).__name__, e)
                     self._reopen_streams("loopback_error")
@@ -557,15 +546,10 @@ class AudioMixer:
             n_loopback_needed = int(round(n_native * self._loopback_sample_rate / mic_rate))
             if n_loopback_needed <= 0:
                 n_loopback_needed = n_mic
+            loopback_got = min(n_loopback_needed, self._loopback_buffer_samples)
             loopback_chunk = self._consume_loopback_chunk(n_loopback_needed)
             self._last_block_at = time.monotonic()
-            self.health.observe(
-                mic_rms_raw,
-                _rms32(loopback_chunk),
-                n_loopback_needed,
-                n_loopback_needed - self._last_loopback_short,
-            )
-            beat = self.health.heartbeat()
+            beat = self.health.observe(mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got)
             if beat is not None:
                 diag("capture_stats", **beat)
 
