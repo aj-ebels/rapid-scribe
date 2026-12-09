@@ -65,6 +65,40 @@ def test_muted_mic_alone_is_not_reported():
     assert capture_notice(h.snapshot()) is None
 
 
+def test_in_person_meeting_with_no_call_audio_is_not_reported():
+    """Field report 2026-12-09: only the Jabra mic is used; nothing plays through its speaker."""
+    clock = Clock()
+    h = CaptureHealth(clock=clock)
+    h.set_devices(JABRA, JABRA + " [Loopback]")
+    _run(h, clock, SILENCE_WARN_SEC * 5, mic=0.02, loop=0.0)
+    assert capture_notice(h.snapshot()) is None
+    h.note_reopen("read_error", JABRA, JABRA + " [Loopback]")
+    _run(h, clock, SILENCE_WARN_SEC * 2, mic=0.02, loop=0.0)
+    assert capture_notice(h.snapshot()) is None
+
+
+def test_quiet_stretch_of_a_call_is_not_reported():
+    clock = Clock()
+    h = CaptureHealth(clock=clock)
+    h.set_devices(JABRA, JABRA + " [Loopback]")
+    _run(h, clock, 30, mic=0.02, loop=0.05)
+    _run(h, clock, SILENCE_WARN_SEC * 2, mic=0.02, loop=0.0)
+    assert capture_notice(h.snapshot()) is None
+
+
+def test_call_audio_back_after_a_reopen_clears_the_warning():
+    clock = Clock()
+    h = CaptureHealth(clock=clock)
+    h.set_devices(JABRA, JABRA + " [Loopback]")
+    _run(h, clock, 30, mic=0.02, loop=0.05)
+    h.note_reopen("read_error", JABRA, JABRA + " [Loopback]")
+    _run(h, clock, SILENCE_WARN_SEC + 1, mic=0.02, loop=0.0)
+    assert capture_notice(h.snapshot())[0] == NOTICE_WARN
+    _run(h, clock, 1, mic=0.02, loop=0.05)
+    _run(h, clock, SILENCE_WARN_SEC * 2, mic=0.02, loop=0.0)
+    assert capture_notice(h.snapshot()) is None
+
+
 def test_everything_silent_names_both_devices():
     clock = Clock()
     h = CaptureHealth(clock=clock)
@@ -185,7 +219,7 @@ def _app(snap, discreet=False):
 
 def _silent_snap(sec):
     return {"mic_name": SURFACE_MIC, "loop_name": SURFACE_LOOP, "mic_silent_sec": 0.0,
-            "loop_silent_sec": sec, "last_reopen": None, "now": 0.0}
+            "loop_silent_sec": sec, "loop_lost": True, "last_reopen": None, "now": 0.0}
 
 
 def test_banner_shows_hides_and_logs_once_per_kind(monkeypatch):

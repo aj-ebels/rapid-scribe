@@ -60,6 +60,10 @@ class CaptureHealth:
         self._mic_silent_total = 0.0
         self._loop_silent_total = 0.0
         self._last_block_at = None
+        # Call audio was playing, then capture reopened, and none has been heard since.
+        # Silence alone means nothing (an in-person meeting, a quiet stretch of a call).
+        self._loop_ever_heard = False
+        self._loop_lost = False
 
     def set_devices(self, mic_name, loop_name):
         with self._lock:
@@ -81,6 +85,8 @@ class CaptureHealth:
                 self._mic_silent_total += dt
             if loop_rms >= SILENCE_RMS:
                 self._loop_heard = now
+                self._loop_ever_heard = True
+                self._loop_lost = False
             else:
                 self._loop_silent_total += dt
             iv = self._iv
@@ -109,6 +115,8 @@ class CaptureHealth:
             self.loop_name = str(loop_name or "")
             changed = (prev_mic, prev_loop) != (self.mic_name, self.loop_name)
             self.reopens += 1
+            if self._loop_ever_heard:
+                self._loop_lost = True
             if changed:
                 self.device_switches += 1
             if changed or reason == "user_reconnect":
@@ -133,6 +141,7 @@ class CaptureHealth:
                 "loop_name": self.loop_name,
                 "mic_silent_sec": max(0.0, now - self._mic_heard),
                 "loop_silent_sec": max(0.0, now - self._loop_heard),
+                "loop_lost": self._loop_lost,
                 "reopens": self.reopens,
                 "last_reopen": dict(self.last_reopen) if self.last_reopen else None,
                 "now": now,
@@ -189,7 +198,9 @@ def capture_notice(snap: dict | None):
     """What the recording banner should say, as (kind, text), or None for nothing.
 
     kind is NOTICE_INFO (device switched) or NOTICE_WARN (no audio). Mic silence alone is not
-    reported: people mute their mic on purpose, and a muted headset sends zeros.
+    reported: people mute their mic on purpose, and a muted headset sends zeros. Call-audio
+    silence alone is not reported either (an in-person meeting has none): only when call audio
+    was playing and stopped after capture reopened, or when nothing at all is heard.
     """
     if not snap:
         return None
@@ -199,7 +210,7 @@ def capture_notice(snap: dict | None):
     mic_quiet = snap.get("mic_silent_sec", 0.0) >= SILENCE_WARN_SEC
     loop_quiet_sec = snap.get("loop_silent_sec", 0.0)
     loop_quiet = loop_quiet_sec >= SILENCE_WARN_SEC
-    if loop_quiet:
+    if loop_quiet and (mic_quiet or snap.get("loop_lost")):
         if mic_quiet:
             return (
                 NOTICE_WARN,
