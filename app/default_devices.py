@@ -10,7 +10,8 @@ Rules (HomeFollower):
 - If home disappears, follow whatever Windows makes the default.
 - When home comes back, return to it, even if Windows leaves the default elsewhere.
 - If the default changes while home is still present, that was the person's choice:
-  the new default becomes home.
+  the new default becomes home. Unless capture lost the device since the last look: a
+  dropout shorter than one poll can leave Windows' default on the fallback.
 
 Off Windows, or if Core Audio fails, the watcher publishes nothing and capture behaves
 as it did before.
@@ -60,11 +61,12 @@ class HomeFollower:
         self._last_default_id = home.id if home else None
         self._home_was_active = home is not None
 
-    def observe(self, default: Endpoint | None, home_active: bool) -> Endpoint | None:
+    def observe(self, default: Endpoint | None, home_active: bool, capture_lost: bool = False) -> Endpoint | None:
+        """capture_lost: capture hit an error since the last look, so home may have blinked out."""
         default_id = default.id if default else None
         changed = default_id != self._last_default_id
         self._last_default_id = default_id
-        was_active = self._home_was_active
+        was_active = self._home_was_active and not capture_lost
         self._home_was_active = home_active
         if self.home is None:
             self.home = default
@@ -253,6 +255,18 @@ class DefaultDeviceWatcher:
         self._speakers = None
         self._last_defaults = (None, None)
         self._last_home_active = {}
+        self._lost_lock = threading.Lock()
+        self._capture_lost = False
+
+    def note_capture_lost(self):
+        """Capture had a read error or stall. Called from the capture thread."""
+        with self._lost_lock:
+            self._capture_lost = True
+
+    def _take_capture_lost(self) -> bool:
+        with self._lost_lock:
+            lost, self._capture_lost = self._capture_lost, False
+        return lost
 
     def start(self, wait=1.0):
         self._thread = threading.Thread(target=self._run, name="default-device-watch", daemon=True)
@@ -315,8 +329,9 @@ class DefaultDeviceWatcher:
             self._log_default_change("output", self._last_defaults[1], default_speakers)
         self._last_defaults = (default_mic, default_speakers)
 
-        mic = self._decide("input", self._mic, default_mic, reader)
-        speakers = self._decide("output", self._speakers, default_speakers, reader)
+        lost = self._take_capture_lost()
+        mic = self._decide("input", self._mic, default_mic, reader, lost)
+        speakers = self._decide("output", self._speakers, default_speakers, reader, lost)
         prev = self.state
         if (
             prev is None
@@ -333,7 +348,7 @@ class DefaultDeviceWatcher:
                 default_speakers=default_speakers,
             )
 
-    def _decide(self, flow, follower, default, reader):
+    def _decide(self, flow, follower, default, reader, capture_lost=False):
         if follower is None:
             return None
         home_before = follower.home
@@ -341,9 +356,11 @@ class DefaultDeviceWatcher:
         was = self._last_home_active.get(flow)
         if home_before is not None and was is not None and was != active:
             diag("home_device_back" if active else "home_device_lost", flow=flow, device=_label(home_before))
-        target = follower.observe(default, active)
+        target = follower.observe(default, active, capture_lost)
         if follower.home is not home_before and home_before is not None and follower.home is not None:
             diag("home_device_changed", flow=flow, old=_label(home_before), new=_label(follower.home))
+        elif capture_lost and active and home_before is not None and default is not None and default.id != home_before.id:
+            diag("home_kept_after_dropout", flow=flow, home=_label(home_before), default=_label(default))
         self._last_home_active[flow] = (
             reader.is_active(follower.home.id) if follower.home is not home_before and follower.home else active
         )

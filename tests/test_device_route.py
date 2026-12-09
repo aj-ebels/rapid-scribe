@@ -107,6 +107,34 @@ def test_watcher_replays_the_field_incident(diag_lines):
     assert "home_device_changed" not in events
 
 
+def test_sub_poll_dropout_keeps_home_when_windows_leaves_the_default_elsewhere(diag_lines):
+    """The Jabra blinked out and back between two polls; Windows left its default on the Surface."""
+    reader = FakeReader()
+    w = DefaultDeviceWatcher(True, True)
+    w.poll(reader)
+    reader.defaults = {default_devices.E_CAPTURE: SURF_MIC, default_devices.E_RENDER: SURF_SPK}
+    w.note_capture_lost()
+    w.poll(reader)
+    assert (w.state.mic, w.state.speakers) == (JABRA_MIC, JABRA_SPK)
+    assert (w.state.default_mic, w.state.default_speakers) == (SURF_MIC, SURF_SPK)
+    events = [e for e, _ in diag_lines]
+    assert "home_device_changed" not in events
+    assert events.count("home_kept_after_dropout") == 2
+
+    w.poll(reader)
+    assert (w.state.mic, w.state.speakers) == (JABRA_MIC, JABRA_SPK)
+
+
+def test_default_change_without_a_capture_error_moves_home(diag_lines):
+    reader = FakeReader()
+    w = DefaultDeviceWatcher(False, True)
+    w.poll(reader)
+    reader.defaults[default_devices.E_RENDER] = DESK_SPK
+    w.poll(reader)
+    assert w.state.speakers == DESK_SPK
+    assert [kw["new"] for e, kw in diag_lines if e == "home_device_changed"] == ["Desk Speakers"]
+
+
 def test_watcher_state_is_stable_when_nothing_changes(diag_lines):
     reader = FakeReader()
     w = DefaultDeviceWatcher(True, True)
@@ -216,6 +244,10 @@ def mixer(monkeypatch):
 class _Watcher:
     def __init__(self, state):
         self.state = state
+        self.lost = 0
+
+    def note_capture_lost(self):
+        self.lost += 1
 
 
 def test_home_back_reopens_onto_the_jabra_by_name(mixer):
@@ -226,7 +258,7 @@ def test_home_back_reopens_onto_the_jabra_by_name(mixer):
     mixer._watcher.state = RouteState(2, JABRA_MIC, JABRA_SPK, SURF_MIC, SURF_SPK)
     mixer._check_route()
     assert sorted(WORLD["opened"]) == [1, 4], "expected the Jabra mic (1), not its same-named speaker (0), and its loopback (4)"
-    assert mixer._route_open == (JABRA_MIC.id, JABRA_SPK.id)
+    assert mixer._route_seen == 2
     event, kw = [line for line in mixer.diag_lines if line[0] == "capture_reopened"][-1]
     assert kw["reason"] == "device_route"
     assert kw["routed"] is True
@@ -296,4 +328,88 @@ def test_no_second_reopen_when_a_read_error_already_landed_on_the_new_default(mi
     mixer._watcher.state = RouteState(2, SURF_MIC, SURF_SPK, SURF_MIC, SURF_SPK)
     mixer._check_route()
     assert WORLD["opened"] == []
-    assert mixer._route_open == (SURF_MIC.id, SURF_SPK.id)
+    assert mixer._route_seen == 2
+
+
+def _use_jabra_as_default():
+    WORLD["default_in"], WORLD["default_out"] = 1, 0
+
+
+def _use_surface_as_default():
+    WORLD["default_in"], WORLD["default_out"] = 3, 2
+
+
+@pytest.fixture
+def world():
+    saved = ([dict(d) for d in WORLD["devices"]], WORLD["default_in"], WORLD["default_out"])
+    yield WORLD
+    WORLD["devices"], WORLD["default_in"], WORLD["default_out"] = saved
+
+
+def _hide_jabra_from_portaudio(saved):
+    """Windows says the Jabra is back, but PortAudio's device list does not have it yet."""
+    WORLD["devices"] = [
+        dict(d, name="(not yet listed)") if d["name"].startswith(JABRA) else d for d in saved
+    ]
+
+
+def test_read_error_reopen_on_the_wrong_device_is_corrected(mixer, world):
+    """Dropout shorter than one poll: the reopen lands on the Surface, Windows restores the Jabra."""
+    mixer._mic_name, mixer._loopback_name = JABRA, JABRA + " [Loopback]"
+    mixer._watcher = _Watcher(RouteState(1, JABRA_MIC, JABRA_SPK, JABRA_MIC, JABRA_SPK))
+    mixer._check_route()
+    assert WORLD["opened"] == []
+
+    _use_surface_as_default()
+    assert mixer._reopen_streams("read_error") is True
+    assert mixer._mic_name == SURFACE_MIC
+    assert mixer._watcher.lost == 1
+
+    _use_jabra_as_default()
+    WORLD["opened"] = []
+    mixer._last_reopen_attempt = 0.0
+    mixer._check_route()
+    assert sorted(WORLD["opened"]) == [1, 4]
+    assert (mixer._mic_name, mixer._loopback_name) == (JABRA, JABRA + " [Loopback]")
+
+
+def test_missed_route_is_retried_once_portaudio_lists_home(mixer, world):
+    listed = [dict(d) for d in WORLD["devices"]]
+    _hide_jabra_from_portaudio(listed)
+    mixer._watcher = _Watcher(RouteState(1, JABRA_MIC, JABRA_SPK, SURF_MIC, SURF_SPK))
+    mixer._check_route()
+    assert sorted(WORLD["opened"]) == [3, 5]
+    assert any(e == "device_route_missed" for e, _ in mixer.diag_lines)
+    assert mixer._route_seen is None
+
+    WORLD["devices"] = listed
+    WORLD["opened"] = []
+    mixer._last_reopen_attempt = 0.0
+    mixer._check_route()
+    assert WORLD["opened"] == [], "waits ROUTE_RETRY_SEC before trying again"
+
+    mixer._route_retry_at = 0.0
+    mixer._check_route()
+    assert sorted(WORLD["opened"]) == [1, 4]
+    assert mixer._route_seen == 1
+
+
+def test_unreachable_home_is_tried_a_few_times_then_left_alone(mixer, world):
+    import app.audio_mixer as audio_mixer
+    _hide_jabra_from_portaudio([dict(d) for d in WORLD["devices"]])
+    mixer._watcher = _Watcher(RouteState(1, JABRA_MIC, JABRA_SPK, SURF_MIC, SURF_SPK))
+    for _ in range(audio_mixer.ROUTE_MAX_TRIES + 2):
+        mixer._last_reopen_attempt = 0.0
+        mixer._route_retry_at = 0.0
+        mixer._check_route()
+    reopens = [kw for e, kw in mixer.diag_lines if e == "capture_reopened"]
+    assert len(reopens) == audio_mixer.ROUTE_MAX_TRIES
+    assert [e for e, _ in mixer.diag_lines].count("device_route_gave_up") == 1
+    assert mixer._route_seen == 1
+
+    mixer._watcher.state = RouteState(2, JABRA_MIC, JABRA_SPK, JABRA_MIC, JABRA_SPK)
+    mixer._last_reopen_attempt = 0.0
+    mixer._check_route()
+    assert len([e for e, _ in mixer.diag_lines if e == "capture_reopened"]) == audio_mixer.ROUTE_MAX_TRIES + 1, (
+        "a new watcher state gets a fresh try"
+    )

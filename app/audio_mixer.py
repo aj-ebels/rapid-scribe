@@ -27,6 +27,9 @@ STREAM_REOPEN_COOLDOWN_SEC = 2.0
 MIC_ERROR_REOPEN_THRESHOLD = 5
 MIC_STALL_SEC = 3.0
 REOPEN_FAIL_LOG_EVERY = 15
+ROUTE_RETRY_SEC = 10.0  # wait between tries to reach a device the watcher wants but we could not open
+ROUTE_MAX_TRIES = 3  # then stay put until the watcher reports something new
+CAPTURE_LOST_REASONS = ("read_error", "loopback_error", "mic_stalled")
 
 try:
     import pyaudiowpatch as pyaudio
@@ -42,6 +45,10 @@ def _bytes_to_float_mono(data: bytes, channels: int) -> np.ndarray:
     if channels > 1:
         arr = arr.reshape(-1, channels).mean(axis=1)
     return (arr.astype(np.float32) / 32768.0)
+
+
+def _same_name(a, b) -> bool:
+    return str(a or "").strip().casefold() == str(b or "").strip().casefold()
 
 
 def _rms32(samples: np.ndarray) -> float:
@@ -104,7 +111,10 @@ class AudioMixer:
         self._reconnect_requested = False
         self._watcher = None
         self._route_seen = None
-        self._route_open = None
+        self._route_seq = None
+        self._route_tries = 0
+        self._route_retry_at = 0.0
+        self._route_missed = False
         self.health = CaptureHealth()
 
     def health_snapshot(self) -> dict:
@@ -316,9 +326,13 @@ class AudioMixer:
         if now - self._last_reopen_attempt < STREAM_REOPEN_COOLDOWN_SEC:
             return False
         self._last_reopen_attempt = now
+        if reason in CAPTURE_LOST_REASONS and self._watcher is not None:
+            # The device may have blinked out between two watcher polls.
+            self._watcher.note_capture_lost()
         prev_mic, prev_loop = self._mic_name, self._loopback_name
         gap = None if self._last_block_at is None else round(time.monotonic() - self._last_block_at, 1)
-        st, mic_route, loop_route = self._route_names()
+        _st, mic_route, loop_route = self._route_names()
+        self._route_missed = False
         try:
             self._close_stream(self._mic_stream, "Mic")
             self._close_stream(self._loopback_stream, "Loopback")
@@ -347,6 +361,7 @@ class AudioMixer:
                     raise
                 # Home is back for Windows but PortAudio does not list it (yet): use the default.
                 diag("device_route_missed", mic=mic_route, loopback=loop_route, error=str(e))
+                self._route_missed = True
                 mic_route = loop_route = None
                 mic_info, loop_info = self._lookup_devices(
                     self._p, None, None, mic_name=pinned_mic, loop_name=pinned_loop
@@ -367,8 +382,9 @@ class AudioMixer:
             self._loopback_buffer_samples = 0
             self._mic_read_errors = 0
             self._loop_read_errors = 0
-            if st is not None:
-                self._route_open = st.ids
+            if reason != "device_route":
+                # Check where this landed against the watcher's target on the next loop.
+                self._route_seen = None
             failed_attempts, self._reopen_failures = self._reopen_failures, 0
             trigger, self._last_error = self._last_error, None
             changed = self.health.note_reopen(reason, self._mic_name, self._loopback_name)
@@ -403,24 +419,48 @@ class AudioMixer:
             return False
 
     def _check_route(self):
-        """Reopen when the watcher's view of where we belong differs from what is open."""
+        """Reopen when what is open differs from where the watcher says we belong.
+
+        Compares device names, not watcher sequence numbers, so a reopen that landed on the
+        wrong device (a dropout shorter than one poll, or home not listed by PortAudio yet) is
+        caught. A device we cannot reach is retried every ROUTE_RETRY_SEC, up to ROUTE_MAX_TRIES,
+        then left alone until the watcher reports something new.
+        """
         w = self._watcher
         st = w.state if w is not None else None
         if st is None or st.seq == self._route_seen:
             return
-        if self._route_open is None or self._already_on(st):
-            self._route_open = st.ids
+        if self._already_on(st):
             self._route_seen = st.seq
             return
-        if any(want is not None and want != have for want, have in zip(st.ids, self._route_open)):
-            if not self._reopen_streams("device_route"):
-                return
-        self._route_seen = st.seq
+        if st.seq != self._route_seq:
+            self._route_seq, self._route_tries, self._route_retry_at = st.seq, 0, 0.0
+        now = time.monotonic()
+        if now < self._route_retry_at or time.time() - self._last_reopen_attempt < STREAM_REOPEN_COOLDOWN_SEC:
+            return
+        self._route_tries += 1
+        # A pinned side was found by the watcher's name; an unpinned side is Windows' default
+        # as of this reopen (if that moves, the watcher reports a new state). So trust success.
+        if self._reopen_streams("device_route") and not self._route_missed:
+            self._route_seen = st.seq
+            return
+        if self._route_tries >= ROUTE_MAX_TRIES:
+            diag(
+                "device_route_gave_up",
+                tries=self._route_tries,
+                want_mic=st.mic.name if st.mic else None,
+                want_speakers=st.speakers.name if st.speakers else None,
+                mic_name=self._mic_name,
+                loopback_name=self._loopback_name,
+            )
+            self._route_seen = st.seq
+        else:
+            self._route_retry_at = now + ROUTE_RETRY_SEC
 
     def _already_on(self, st) -> bool:
-        """A read-error reopen may already have landed where the watcher now points."""
-        mic_ok = st.mic is None or st.mic.name == self._mic_name
-        loop_ok = st.speakers is None or st.speakers.name + LOOPBACK_SUFFIX == self._loopback_name
+        """True when the open devices are the ones the watcher wants (names, case-insensitive)."""
+        mic_ok = st.mic is None or _same_name(st.mic.name, self._mic_name)
+        loop_ok = st.speakers is None or _same_name(st.speakers.name + LOOPBACK_SUFFIX, self._loopback_name)
         return mic_ok and loop_ok
 
     def _note_read_error(self, side, device, count, e) -> bool:
@@ -545,7 +585,7 @@ class AudioMixer:
                 if stream_err or self._loop_read_errors >= MIC_ERROR_REOPEN_THRESHOLD:
                     self._last_error = "loopback: %s: %s" % (type(e).__name__, e)
                     self._reopen_streams("loopback_error")
-                    continue
+                # Keep the mic block either way; missing loopback is padded with silence.
 
             # Native mic length keeps the timeline right if the new device uses another rate.
             mic_rate = self._mic_sample_rate or self.sample_rate or 1
@@ -652,7 +692,9 @@ class AudioMixer:
         if watcher is not None:
             watcher.stop()
         self._route_seen = None
-        self._route_open = None
+        self._route_seq = None
+        self._route_tries = 0
+        self._route_retry_at = 0.0
         if was_running:
             diag("capture_summary", **self.health.summary())
         t = self._thread

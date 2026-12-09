@@ -136,6 +136,8 @@ When the built exe runs but nothing gets transcribed, the app writes a **diagnos
    - `capture_stats` (once a minute) — mic and call-audio levels in dBFS, `loop_fill_pct` (share of call audio the loopback did not deliver), seconds of silence per side, read errors and reopens.
    - `capture_read_error`, `capture_reopened`, `capture_reopen_failed` — a device failed and capture reopened. `capture_reopened` names the old and new devices when they differ.
    - `device_watch_started`, `default_device_changed`, `home_device_lost` / `home_device_back` — Windows moved its default speaker or mic, or the device the recording started on dropped out and came back.
+   - `home_device_changed` — the default moved while the home device was still connected, so the new default became home. `home_kept_after_dropout` — the default moved right after a capture error, so it is treated as a dropout and home is kept.
+   - `device_route_missed` / `device_route_gave_up` — capture could not open the device the watcher wanted (PortAudio does not list it yet), so it used the default. It retries every 10 s and gives up after 3 tries until the watcher reports something new.
    - `capture_notice` — the recording banner was shown (device changed, or no call audio for a minute).
    - `capture_summary` — written at Stop: duration, reopens, device switches, seconds of silence per side.
 

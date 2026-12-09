@@ -188,3 +188,39 @@ def test_persistent_loopback_errors_are_logged_sparingly(monkeypatch):
     mixer._run_capture()
     counts = [kw["count"] for event, kw in lines if event == "capture_read_error"]
     assert counts == [1, 5, 10]
+
+
+def test_loopback_error_keeps_the_mic_block(monkeypatch):
+    """A failing loopback must not cost the mic audio already read, even while reopen is on cooldown."""
+    AudioMixer = _mixer(monkeypatch)
+    import app.audio_mixer as audio_mixer
+    monkeypatch.setattr(audio_mixer, "diag", lambda *p, **kw: None)
+    monkeypatch.setattr(AudioMixer, "_reopen_streams", lambda self, reason="read_error": False)
+    blocks = {"read": 0}
+
+    class Mic:
+        def get_read_available(self):
+            return 4096
+
+        def read(self, n, exception_on_overflow=False):
+            blocks["read"] += 1
+            if blocks["read"] == 8:
+                mixer._running = False
+            return (b"\x10\x00" * n)
+
+    class Loop:
+        def get_read_available(self):
+            return -9999
+
+    delivered = []
+    mixer = AudioMixer(sample_rate=48000, frames_per_read=4096)
+    mixer.set_stereo_callback(lambda frames: delivered.append(frames))
+    mixer._running = True
+    mixer._mic_stream = Mic()
+    mixer._loopback_stream = Loop()
+    mixer._mic_sample_rate = 48000
+    mixer._loopback_sample_rate = 48000
+    mixer._mic_channels = 1
+    mixer._loopback_channels = 2
+    mixer._run_capture()
+    assert len(delivered) == blocks["read"]

@@ -91,6 +91,31 @@ def test_reopen_on_the_same_devices_is_not_a_device_change():
     assert capture_notice(h.snapshot()) is None
 
 
+def test_reopen_loop_on_the_same_device_still_warns():
+    """A device that opens but never delivers audio reopens every few seconds; that is still silence."""
+    clock = Clock()
+    h = CaptureHealth(clock=clock)
+    h.set_devices(JABRA, JABRA + " [Loopback]")
+    while clock.t < 1000.0 + SILENCE_WARN_SEC + 1:
+        clock.t += 3.0
+        h.note_reopen("mic_stalled", JABRA, JABRA + " [Loopback]")
+    kind, text = capture_notice(h.snapshot())
+    assert kind == NOTICE_WARN
+    assert JABRA in text
+
+
+def test_reconnect_and_device_switch_give_a_fresh_minute():
+    clock = Clock()
+    h = CaptureHealth(clock=clock)
+    h.set_devices(JABRA, JABRA + " [Loopback]")
+    clock.t += SILENCE_WARN_SEC + 1
+    h.note_reopen("user_reconnect", JABRA, JABRA + " [Loopback]")
+    assert capture_notice(h.snapshot()) is None
+    clock.t += SILENCE_WARN_SEC + 1
+    h.note_reopen("read_error", SURFACE_MIC, SURFACE_LOOP)
+    assert capture_notice(h.snapshot())[0] == NOTICE_INFO
+
+
 def test_device_notice_fades():
     clock = Clock()
     h = CaptureHealth(clock=clock)

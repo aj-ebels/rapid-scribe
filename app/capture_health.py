@@ -111,8 +111,11 @@ class CaptureHealth:
             self.reopens += 1
             if changed:
                 self.device_switches += 1
-            self._mic_heard = now
-            self._loop_heard = now
+            if changed or reason == "user_reconnect":
+                # Fresh grace for a new device or a manual reconnect. A retry on the same device
+                # keeps counting, so a reopen loop that records nothing still raises the warning.
+                self._mic_heard = now
+                self._loop_heard = now
             self.last_reopen = {
                 "reason": reason,
                 "at": now,
