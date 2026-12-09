@@ -75,6 +75,14 @@ def test_everything_silent_names_both_devices():
     assert SURFACE_MIC in text and "3 minutes" in text
 
 
+def test_device_notice_names_a_speakerphone_once():
+    clock = Clock()
+    h = CaptureHealth(clock=clock)
+    h.set_devices(SURFACE_MIC, SURFACE_LOOP)
+    h.note_reopen("device_route", JABRA, JABRA + " [Loopback]")
+    assert capture_notice(h.snapshot()) == (NOTICE_INFO, "Audio device changed. Now recording from %s." % JABRA)
+
+
 def test_reopen_on_the_same_devices_is_not_a_device_change():
     clock = Clock()
     h = CaptureHealth(clock=clock)

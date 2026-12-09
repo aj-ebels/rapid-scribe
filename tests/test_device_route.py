@@ -285,3 +285,15 @@ def test_failed_reopens_are_logged_sparingly(mixer):
         assert mixer._reopen_streams("read_error") is False
     failed = [kw for e, kw in mixer.diag_lines if e == "capture_reopen_failed"]
     assert [kw["attempts"] for kw in failed] == [1, audio_mixer.REOPEN_FAIL_LOG_EVERY, audio_mixer.REOPEN_FAIL_LOG_EVERY * 2]
+
+
+def test_no_second_reopen_when_a_read_error_already_landed_on_the_new_default(mixer):
+    """Field log 2026-12-09: the read-error reopen reached the Surface before the watcher did."""
+    mixer._mic_name, mixer._loopback_name = JABRA, JABRA + " [Loopback]"
+    mixer._watcher = _Watcher(RouteState(1, JABRA_MIC, JABRA_SPK, JABRA_MIC, JABRA_SPK))
+    mixer._check_route()
+    mixer._mic_name, mixer._loopback_name = SURFACE_MIC, SURFACE_SPK + " [Loopback]"
+    mixer._watcher.state = RouteState(2, SURF_MIC, SURF_SPK, SURF_MIC, SURF_SPK)
+    mixer._check_route()
+    assert WORLD["opened"] == []
+    assert mixer._route_open == (SURF_MIC.id, SURF_SPK.id)

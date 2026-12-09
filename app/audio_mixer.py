@@ -408,7 +408,7 @@ class AudioMixer:
         st = w.state if w is not None else None
         if st is None or st.seq == self._route_seen:
             return
-        if self._route_open is None:
+        if self._route_open is None or self._already_on(st):
             self._route_open = st.ids
             self._route_seen = st.seq
             return
@@ -416,6 +416,12 @@ class AudioMixer:
             if not self._reopen_streams("device_route"):
                 return
         self._route_seen = st.seq
+
+    def _already_on(self, st) -> bool:
+        """A read-error reopen may already have landed where the watcher now points."""
+        mic_ok = st.mic is None or st.mic.name == self._mic_name
+        loop_ok = st.speakers is None or st.speakers.name + LOOPBACK_SUFFIX == self._loopback_name
+        return mic_ok and loop_ok
 
     def _note_read_error(self, side, device, count, e) -> bool:
         """Log the 1st and every MIC_ERROR_REOPEN_THRESHOLD-th failure. True for a PortAudio stream error."""

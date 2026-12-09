@@ -210,5 +210,6 @@ def capture_notice(snap: dict | None):
         )
     last = snap.get("last_reopen")
     if last and last.get("changed") and now - last.get("at", 0.0) < DEVICE_NOTICE_SEC:
-        return (NOTICE_INFO, "Audio device changed. Now recording from %s and %s." % (mic, loop))
+        devices = mic if mic == loop else "%s and %s" % (mic, loop)
+        return (NOTICE_INFO, "Audio device changed. Now recording from %s." % devices)
     return None
