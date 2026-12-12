@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .diagnostic import write as diag
+from .diagnostic import chunk_id, write as diag
 from .audio_leveler import AudioLeveler, AudioLevelerConfig
 from . import dev_config
 import sounddevice as sd
@@ -122,7 +122,7 @@ def capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings
         wavfile.write(wav_path, SAMPLE_RATE, audio_int16)
         diag(
             "chunk_queued",
-            path=wav_path,
+            chunk=chunk_id(wav_path),
             worker="default_fixed",
             rms_out=round(rms, 6),
         )
@@ -212,7 +212,7 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
         wavfile.write(wav_path, SAMPLE_RATE, audio_int16)
         diag(
             "chunk_queued",
-            path=wav_path,
+            chunk=chunk_id(wav_path),
             worker="default",
             rms_out=round(rms, 6),
             gain_db=round(float(stats.get("gain_db", 0.0)), 2),
@@ -342,7 +342,7 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
         wavfile.write(wav_path, SAMPLE_RATE, chunk_int16)
         try:
             chunk_queue.put((wav_path, rms), timeout=1.0)
-            diag("chunk_queued", path=wav_path, worker=worker_tag, rms_out=round(rms, 6))
+            diag("chunk_queued", chunk=chunk_id(wav_path), worker=worker_tag, rms_out=round(rms, 6))
         except queue.Full:
             pass
 
@@ -526,8 +526,11 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
 
 def meeting_chunk_ready(app, wav_path: str, rms: float = None):
     """Callback from ChunkRecorder (in-process Meeting mode): queue WAV path and RMS for transcription."""
-    diag("chunk_queued", path=wav_path, worker="meeting")
     try:
         app.chunk_queue.put_nowait((wav_path, rms) if rms is not None else wav_path)
     except queue.Full:
-        pass
+        diag("chunk_dropped_queue_full", chunk=chunk_id(wav_path))
+        try:
+            os.remove(wav_path)
+        except OSError:
+            pass

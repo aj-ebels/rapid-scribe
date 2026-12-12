@@ -15,6 +15,8 @@ from collections import deque
 import numpy as np
 from scipy.signal import resample
 from .audio_leveler import AudioLeveler, AudioLevelerConfig
+from .capture_health import LOOPBACK_SUFFIX, CaptureHealth
+from .default_devices import DefaultDeviceWatcher
 from .diagnostic import write as diag
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,10 @@ MAX_LOOPBACK_BUF_SAMPLES = 240000
 STREAM_REOPEN_COOLDOWN_SEC = 2.0
 MIC_ERROR_REOPEN_THRESHOLD = 5
 MIC_STALL_SEC = 3.0
+REOPEN_FAIL_LOG_EVERY = 15
+ROUTE_RETRY_SEC = 10.0  # wait between tries to reach a device the watcher wants but we could not open
+ROUTE_MAX_TRIES = 3  # then stay put until the watcher reports something new
+CAPTURE_LOST_REASONS = ("read_error", "loopback_error", "mic_stalled")
 
 try:
     import pyaudiowpatch as pyaudio
@@ -39,6 +45,10 @@ def _bytes_to_float_mono(data: bytes, channels: int) -> np.ndarray:
     if channels > 1:
         arr = arr.reshape(-1, channels).mean(axis=1)
     return (arr.astype(np.float32) / 32768.0)
+
+
+def _same_name(a, b) -> bool:
+    return str(a or "").strip().casefold() == str(b or "").strip().casefold()
 
 
 def _rms32(samples: np.ndarray) -> float:
@@ -93,7 +103,27 @@ class AudioMixer:
         self._follow_mic_default = False
         self._follow_loopback_default = False
         self._mic_read_errors = 0
+        self._loop_read_errors = 0
         self._last_reopen_attempt = 0.0
+        self._reopen_failures = 0
+        self._last_error = None
+        self._last_block_at = None
+        self._reconnect_requested = False
+        self._watcher = None
+        self._route_seen = None
+        self._route_seq = None
+        self._route_tries = 0
+        self._route_retry_at = 0.0
+        self._route_missed = False
+        self.health = CaptureHealth()
+
+    def health_snapshot(self) -> dict:
+        """Devices, silence timers and the last reopen, for the recording banner."""
+        return self.health.snapshot()
+
+    def request_reconnect(self):
+        """Ask the capture thread to reopen both devices now (the UI's Reconnect audio)."""
+        self._reconnect_requested = True
 
     def _close_stream(self, stream, name: str):
         if stream is None:
@@ -158,6 +188,8 @@ class AudioMixer:
         """Find a WASAPI device by the name saved at Start. Never substitutes another device.
 
         MME and DirectSound list the same names at lower indexes, so hostApi must match.
+        A speakerphone can give its speaker and its mic the same name, so only devices
+        that can record are considered.
         """
         want = (name or "").strip().casefold()
         if not want:
@@ -166,6 +198,7 @@ class AudioMixer:
         def _same(info):
             return (
                 info.get("hostApi") == host_api
+                and int(info.get("maxInputChannels") or 0) > 0
                 and str(info.get("name") or "").strip().casefold() == want
             )
 
@@ -269,6 +302,22 @@ class AudioMixer:
                 % (self._mic_sample_rate, e)
             ) from e
 
+    def _route_names(self):
+        """Names to pin for sides that follow the default but belong on their home device.
+
+        Only set when the watcher says home is back while Windows' default is elsewhere.
+        """
+        st = self._watcher.state if self._watcher is not None else None
+        mic_route = loop_route = None
+        if st is not None:
+            if self._follow_mic_default and st.mic and (st.default_mic is None or st.mic.id != st.default_mic.id):
+                mic_route = st.mic.name
+            if self._follow_loopback_default and st.speakers and (
+                st.default_speakers is None or st.speakers.id != st.default_speakers.id
+            ):
+                loop_route = st.speakers.name + LOOPBACK_SUFFIX
+        return st, mic_route, loop_route
+
     def _reopen_streams(self, reason: str = "read_error") -> bool:
         """Close and open again. Sessions on the system default resolve it fresh."""
         if not self._running:
@@ -277,6 +326,13 @@ class AudioMixer:
         if now - self._last_reopen_attempt < STREAM_REOPEN_COOLDOWN_SEC:
             return False
         self._last_reopen_attempt = now
+        if reason in CAPTURE_LOST_REASONS and self._watcher is not None:
+            # The device may have blinked out between two watcher polls.
+            self._watcher.note_capture_lost()
+        prev_mic, prev_loop = self._mic_name, self._loopback_name
+        gap = None if self._last_block_at is None else round(time.monotonic() - self._last_block_at, 1)
+        _st, mic_route, loop_route = self._route_names()
+        self._route_missed = False
         try:
             self._close_stream(self._mic_stream, "Mic")
             self._close_stream(self._loopback_stream, "Loopback")
@@ -290,13 +346,26 @@ class AudioMixer:
             self._p = pyaudio.PyAudio()
             # Defaults are resolved again on the new PortAudio instance.
             # A pinned device is found by the name saved at Start; indexes move.
-            mic_info, loop_info = self._lookup_devices(
-                self._p,
-                None,
-                None,
-                mic_name=None if self._follow_mic_default else self._mic_name,
-                loop_name=None if self._follow_loopback_default else self._loopback_name,
-            )
+            pinned_mic = None if self._follow_mic_default else self._mic_name
+            pinned_loop = None if self._follow_loopback_default else self._loopback_name
+            try:
+                mic_info, loop_info = self._lookup_devices(
+                    self._p,
+                    None,
+                    None,
+                    mic_name=mic_route or pinned_mic,
+                    loop_name=loop_route or pinned_loop,
+                )
+            except RuntimeError as e:
+                if not (mic_route or loop_route):
+                    raise
+                # Home is back for Windows but PortAudio does not list it (yet): use the default.
+                diag("device_route_missed", mic=mic_route, loopback=loop_route, error=str(e))
+                self._route_missed = True
+                mic_route = loop_route = None
+                mic_info, loop_info = self._lookup_devices(
+                    self._p, None, None, mic_name=pinned_mic, loop_name=pinned_loop
+                )
             self._open_devices(mic_info, loop_info, set_output_rate=False)
             if not self._running:
                 self._close_stream(self._mic_stream, "Mic")
@@ -312,6 +381,13 @@ class AudioMixer:
             self._loopback_buffer.clear()
             self._loopback_buffer_samples = 0
             self._mic_read_errors = 0
+            self._loop_read_errors = 0
+            if reason != "device_route":
+                # Check where this landed against the watcher's target on the next loop.
+                self._route_seen = None
+            failed_attempts, self._reopen_failures = self._reopen_failures, 0
+            trigger, self._last_error = self._last_error, None
+            changed = self.health.note_reopen(reason, self._mic_name, self._loopback_name)
             log.warning(
                 "Capture reopened (%s): mic=%s (%s), loopback=%s (%s).",
                 reason, self._mic_device_index, self._mic_name,
@@ -324,12 +400,82 @@ class AudioMixer:
                 mic_name=self._mic_name,
                 loopback=self._loopback_device_index,
                 loopback_name=self._loopback_name,
+                device_changed=changed,
+                prev_mic=prev_mic if changed else None,
+                prev_loopback=prev_loop if changed else None,
+                routed=bool(mic_route or loop_route),
+                trigger=trigger,
+                gap_sec=gap,
+                failed_attempts=failed_attempts,
             )
             return True
         except Exception as e:
-            log.exception("Failed to reopen capture streams: %s", e)
-            diag("capture_reopen_failed", reason=reason, error=str(e))
+            self._reopen_failures += 1
+            n = self._reopen_failures
+            if n == 1:
+                log.exception("Failed to reopen capture streams: %s", e)
+            if n == 1 or n % REOPEN_FAIL_LOG_EVERY == 0:
+                diag("capture_reopen_failed", reason=reason, error=str(e), attempts=n)
             return False
+
+    def _check_route(self):
+        """Reopen when what is open differs from where the watcher says we belong.
+
+        Compares device names, not watcher sequence numbers, so a reopen that landed on the
+        wrong device (a dropout shorter than one poll, or home not listed by PortAudio yet) is
+        caught. A device we cannot reach is retried every ROUTE_RETRY_SEC, up to ROUTE_MAX_TRIES,
+        then left alone until the watcher reports something new.
+        """
+        w = self._watcher
+        st = w.state if w is not None else None
+        if st is None or st.seq == self._route_seen:
+            return
+        if self._already_on(st):
+            self._route_seen = st.seq
+            return
+        if st.seq != self._route_seq:
+            self._route_seq, self._route_tries, self._route_retry_at = st.seq, 0, 0.0
+        now = time.monotonic()
+        if now < self._route_retry_at or time.time() - self._last_reopen_attempt < STREAM_REOPEN_COOLDOWN_SEC:
+            return
+        self._route_tries += 1
+        # A pinned side was found by the watcher's name; an unpinned side is Windows' default
+        # as of this reopen (if that moves, the watcher reports a new state). So trust success.
+        if self._reopen_streams("device_route") and not self._route_missed:
+            self._route_seen = st.seq
+            return
+        if self._route_tries >= ROUTE_MAX_TRIES:
+            diag(
+                "device_route_gave_up",
+                tries=self._route_tries,
+                want_mic=st.mic.name if st.mic else None,
+                want_speakers=st.speakers.name if st.speakers else None,
+                mic_name=self._mic_name,
+                loopback_name=self._loopback_name,
+            )
+            self._route_seen = st.seq
+        else:
+            self._route_retry_at = now + ROUTE_RETRY_SEC
+
+    def _already_on(self, st) -> bool:
+        """True when the open devices are the ones the watcher wants (names, case-insensitive)."""
+        mic_ok = st.mic is None or _same_name(st.mic.name, self._mic_name)
+        loop_ok = st.speakers is None or _same_name(st.speakers.name + LOOPBACK_SUFFIX, self._loopback_name)
+        return mic_ok and loop_ok
+
+    def _note_read_error(self, side, device, count, e) -> bool:
+        """Log the 1st and every MIC_ERROR_REOPEN_THRESHOLD-th failure. True for a PortAudio stream error."""
+        self.health.note_read_error()
+        if count == 1 or count % MIC_ERROR_REOPEN_THRESHOLD == 0:
+            log.warning("%s read failed (%d): %s", side.capitalize(), count, e)
+            diag(
+                "capture_read_error",
+                side=side,
+                device=device,
+                error="%s: %s" % (type(e).__name__, e),
+                count=count,
+            )
+        return isinstance(e, OSError) and e.errno is not None and e.errno < 0
 
     def set_stereo_callback(self, callback):
         """Set callable(stereo_frames: np.ndarray) invoked from capture thread for each block."""
@@ -356,6 +502,13 @@ class AudioMixer:
         """
         last_audio = time.monotonic()
         while self._running:
+            if self._reconnect_requested:
+                self._reconnect_requested = False
+                self._last_reopen_attempt = 0.0
+                if self._reopen_streams("user_reconnect"):
+                    last_audio = time.monotonic()
+                continue
+            self._check_route()
             if self._mic_stream is None or self._loopback_stream is None:
                 if self._reopen_streams():
                     last_audio = time.monotonic()
@@ -365,7 +518,7 @@ class AudioMixer:
             try:
                 avail = self._mic_stream.get_read_available()
                 if avail < 0:
-                    raise OSError(avail, "mic stream error")
+                    raise OSError(avail, "mic stream error %d" % avail)
                 if avail < self.frames_per_read:
                     now = time.monotonic()
                     if now - last_audio >= MIC_STALL_SEC:
@@ -373,7 +526,9 @@ class AudioMixer:
                             "capture_stalled",
                             seconds=round(now - last_audio, 1),
                             mic=self._mic_device_index,
+                            mic_name=self._mic_name,
                         )
+                        self._last_error = "mic: no audio for %.1fs" % (now - last_audio)
                         self._reopen_streams("mic_stalled")
                         last_audio = time.monotonic()
                     time.sleep(0.01)
@@ -391,9 +546,8 @@ class AudioMixer:
                 if not self._running:
                     break
                 self._mic_read_errors += 1
-                stream_err = isinstance(e, OSError) and e.errno is not None and e.errno < 0
-                if stream_err or self._mic_read_errors == 1 or self._mic_read_errors % MIC_ERROR_REOPEN_THRESHOLD == 0:
-                    log.warning("Mic read failed (%d): %s", self._mic_read_errors, e)
+                stream_err = self._note_read_error("mic", self._mic_name, self._mic_read_errors, e)
+                self._last_error = "mic: %s: %s" % (type(e).__name__, e)
                 if stream_err or self._mic_read_errors >= MIC_ERROR_REOPEN_THRESHOLD:
                     self._reopen_streams()
                 time.sleep(min(0.05 * self._mic_read_errors, 0.5))
@@ -415,8 +569,7 @@ class AudioMixer:
                 while True:
                     available = self._loopback_stream.get_read_available()
                     if available < 0:
-                        self._reopen_streams("loopback_error")
-                        break
+                        raise OSError(available, "loopback stream error %d" % available)
                     if available <= 0:
                         break
                     to_read = min(available, self.frames_per_read * 2)
@@ -425,15 +578,26 @@ class AudioMixer:
                         break
                     chunk = _bytes_to_float_mono(loopback_data, self._loopback_channels)
                     self._append_loopback_chunk(chunk)
+                self._loop_read_errors = 0
             except Exception as e:
-                log.warning("Loopback read failed: %s", e)
+                self._loop_read_errors += 1
+                stream_err = self._note_read_error("loopback", self._loopback_name, self._loop_read_errors, e)
+                if stream_err or self._loop_read_errors >= MIC_ERROR_REOPEN_THRESHOLD:
+                    self._last_error = "loopback: %s: %s" % (type(e).__name__, e)
+                    self._reopen_streams("loopback_error")
+                # Keep the mic block either way; missing loopback is padded with silence.
 
             # Native mic length keeps the timeline right if the new device uses another rate.
             mic_rate = self._mic_sample_rate or self.sample_rate or 1
             n_loopback_needed = int(round(n_native * self._loopback_sample_rate / mic_rate))
             if n_loopback_needed <= 0:
                 n_loopback_needed = n_mic
+            loopback_got = min(n_loopback_needed, self._loopback_buffer_samples)
             loopback_chunk = self._consume_loopback_chunk(n_loopback_needed)
+            self._last_block_at = time.monotonic()
+            beat = self.health.observe(mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got)
+            if beat is not None:
+                diag("capture_stats", **beat)
 
             # Resample loopback to output (mic) rate so we get exactly n_mic samples
             if len(loopback_chunk) != n_mic:
@@ -511,13 +675,28 @@ class AudioMixer:
                 self._mic_sample_rate, self._loopback_sample_rate, self.sample_rate,
             )
 
+        self.health = CaptureHealth()
+        self.health.set_devices(self._mic_name, self._loopback_name)
+        if self._follow_mic_default or self._follow_loopback_default:
+            self._watcher = DefaultDeviceWatcher(self._follow_mic_default, self._follow_loopback_default)
+            self._watcher.start()
         self._running = True
         self._thread = threading.Thread(target=self._run_capture, daemon=True)
         self._thread.start()
         log.debug("In-process mic+loopback capture started.")
 
     def stop(self):
+        was_running = self._running
         self._running = False
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            watcher.stop()
+        self._route_seen = None
+        self._route_seq = None
+        self._route_tries = 0
+        self._route_retry_at = 0.0
+        if was_running:
+            diag("capture_summary", **self.health.summary())
         t = self._thread
         if t is not None:
             t.join(timeout=1.5)

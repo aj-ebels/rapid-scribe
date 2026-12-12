@@ -29,6 +29,33 @@ def log_file_path() -> Path:
     return _get_log_path()
 
 
+def chunk_id(path) -> str:
+    """Short name for a chunk WAV in log lines (the temp folder is the same for every chunk)."""
+    try:
+        return Path(str(path)).stem
+    except Exception:
+        return str(path)
+
+
+def _start_details() -> dict:
+    """App version and platform for the start line, so a log says what produced it."""
+    import platform
+
+    details = {}
+    try:
+        from . import __version__
+
+        details["version"] = __version__
+    except Exception:
+        pass
+    try:
+        details["os"] = platform.platform()
+        details["python"] = platform.python_version()
+    except Exception:
+        pass
+    return details
+
+
 def _enabled():
     if getattr(sys, "frozen", False):
         return True
@@ -59,7 +86,7 @@ def init():
     if _ready or not _enabled():
         return
     _ready = True
-    write("---", "start", frozen=getattr(sys, "frozen", False), cwd=os.getcwd())
+    write("---", "start", frozen=getattr(sys, "frozen", False), cwd=os.getcwd(), **_start_details())
 
 
 def write(*parts, **kwargs):

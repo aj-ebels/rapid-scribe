@@ -18,7 +18,9 @@ import numpy as np
 import sounddevice as sd
 from scipy.signal import resample
 from .audio_leveler import AudioLeveler, AudioLevelerConfig
+from .capture_health import CaptureHealth
 from .devices import resolve_loopback_target
+from .diagnostic import write as diag
 from .pulse_monitor import PulseMonitorStream
 
 log = logging.getLogger(__name__)
@@ -85,6 +87,18 @@ class AudioMixerSD:
         self._loopback_target = None  # {"backend": "portaudio", "index"} or {"backend": "pulse", "source"}
         self._mic_read_errors = 0
         self._last_reopen_attempt = 0.0
+        self._reconnect_requested = False
+        self._mic_name = ""
+        self._loopback_name = ""
+        self.health = CaptureHealth()
+
+    def health_snapshot(self) -> dict:
+        """Devices, silence timers and the last reopen, for the recording banner."""
+        return self.health.snapshot()
+
+    def request_reconnect(self):
+        """Ask the capture thread to reopen both devices now (the UI's Reconnect audio)."""
+        self._reconnect_requested = True
 
     def _close_stream(self, stream, name: str):
         if stream is None:
@@ -170,7 +184,7 @@ class AudioMixerSD:
         self._mic_stream.start()
         self._loopback_stream.start()
 
-    def _reopen_streams(self) -> bool:
+    def _reopen_streams(self, reason: str = "read_error") -> bool:
         if not self._running:
             return False
         now = time.time()
@@ -184,10 +198,13 @@ class AudioMixerSD:
             self._loopback_buffer.clear()
             self._loopback_buffer_samples = 0
             self._mic_read_errors = 0
-            log.warning("Capture streams were reopened after repeated mic read failures.")
+            self.health.note_reopen(reason, self._mic_name, self._loopback_name)
+            log.warning("Capture streams were reopened (%s).", reason)
+            diag("capture_reopened", reason=reason, mic_name=self._mic_name, loopback_name=self._loopback_name)
             return True
         except Exception as e:
             log.exception("Failed to reopen capture streams: %s", e)
+            diag("capture_reopen_failed", reason=reason, error=str(e))
             return False
 
     def set_stereo_callback(self, callback):
@@ -213,6 +230,11 @@ class AudioMixerSD:
         continuous so transcription of other participants is usable.
         """
         while self._running:
+            if self._reconnect_requested:
+                self._reconnect_requested = False
+                self._last_reopen_attempt = 0.0
+                self._reopen_streams("user_reconnect")
+                continue
             if self._mic_stream is None or self._loopback_stream is None:
                 break
             try:
@@ -228,8 +250,11 @@ class AudioMixerSD:
                 if not self._running:
                     break
                 self._mic_read_errors += 1
+                self.health.note_read_error()
                 if self._mic_read_errors == 1 or self._mic_read_errors % MIC_ERROR_REOPEN_THRESHOLD == 0:
                     log.warning("Mic read failed (%d): %s", self._mic_read_errors, e)
+                    diag("capture_read_error", side="mic", device=self._mic_name,
+                         error="%s: %s" % (type(e).__name__, e), count=self._mic_read_errors)
                 if self._mic_read_errors >= MIC_ERROR_REOPEN_THRESHOLD:
                     self._reopen_streams()
                 time.sleep(min(0.05 * self._mic_read_errors, 0.5))
@@ -249,13 +274,18 @@ class AudioMixerSD:
                         break
                     self._append_loopback_chunk(_to_mono(loopback_frames))
             except Exception as e:
+                self.health.note_read_error()
                 log.warning("Loopback read failed: %s", e)
 
             # Consume exactly the loopback samples that match this block's duration (time-aligned)
             n_loopback_needed = int(round(n_mic * self._loopback_sample_rate / self._mic_sample_rate))
             if n_loopback_needed <= 0:
                 n_loopback_needed = n_mic
+            loopback_got = min(n_loopback_needed, self._loopback_buffer_samples)
             loopback_chunk = self._consume_loopback_chunk(n_loopback_needed)
+            beat = self.health.observe(mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got)
+            if beat is not None:
+                diag("capture_stats", **beat)
 
             # Resample loopback to output (mic) rate so we get exactly n_mic samples
             if len(loopback_chunk) != n_mic:
@@ -367,12 +397,18 @@ class AudioMixerSD:
                 self._mic_sample_rate, self._loopback_sample_rate, self.sample_rate,
             )
 
+        self._mic_name = str(mic_info.get("name") or "")
+        self._loopback_name = str(loopback_name or "")
+        self.health = CaptureHealth()
+        self.health.set_devices(self._mic_name, self._loopback_name)
         self._running = True
         self._thread = threading.Thread(target=self._run_capture, daemon=True)
         self._thread.start()
         log.debug("In-process mic+monitor capture started.")
 
     def stop(self):
+        if self._running:
+            diag("capture_summary", **self.health.summary())
         self._running = False
         t = self._thread
         if t is not None:

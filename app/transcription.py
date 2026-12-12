@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from .settings import DEFAULT_TRANSCRIPTION_MODEL, load_settings
-from .diagnostic import write as diag
+from .diagnostic import chunk_id, write as diag
 from .transcript_join import repair_asr_text
 
 # Single default: used for dropdown default and for "Install model" (recommended model).
@@ -527,6 +527,14 @@ def start_transcription_subprocess(chunk_queue, text_queue, stop_event, model_id
     return proc
 
 
+def _backlog(chunk_queue):
+    """Chunks still waiting; a growing number means transcription is falling behind."""
+    try:
+        return chunk_queue.qsize()
+    except Exception:  # macOS multiprocessing queues do not implement qsize
+        return None
+
+
 def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
     """Take WAV paths (or (path, rms)) from chunk_queue, transcribe with selected model, push text to text_queue, delete file.
     Intended to run in a subprocess (via start_transcription_subprocess) to avoid holding the GIL in the main process."""
@@ -581,7 +589,7 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                 else:
                     diag(
                         "transcription_skipped_low_rms",
-                        path=path,
+                        chunk=chunk_id(path),
                         rms=rms,
                         threshold=effective_min_rms,
                         base_threshold=min_rms,
@@ -596,13 +604,13 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                 hangover_left = gate_hangover_chunks
             if rms is not None and rms < effective_min_rms and hangover_left >= 0:
                 try:
-                    diag("transcription_hangover_keep", path=path, rms=rms, threshold=effective_min_rms)
+                    diag("transcription_hangover_keep", chunk=chunk_id(path), rms=rms, threshold=effective_min_rms)
                 except Exception:
                     pass
             path_obj = Path(path)
             path_exists = path_obj.exists()
-            diag("transcription_got_path", path=path, exists=path_exists)
             if not path_exists:
+                diag("transcription_chunk_missing", chunk=chunk_id(path))
                 continue
             try:
                 result = model.recognize(path)
@@ -614,11 +622,17 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                     # Emit a (text, gap_seconds) tuple so the UI can join chunks intelligently.
                     text = repair_asr_text(text.strip())
                     text_queue.put_nowait((text, gap))
-                    diag("transcription_ok", path=path, text_len=len(text), gap=round(gap, 2))
+                    diag(
+                        "transcription_ok",
+                        chunk=chunk_id(path),
+                        text_len=len(text),
+                        gap=round(gap, 2),
+                        backlog=_backlog(chunk_queue),
+                    )
                 else:
-                    diag("transcription_empty", path=path)
+                    diag("transcription_empty", chunk=chunk_id(path), backlog=_backlog(chunk_queue))
             except Exception as e:
-                diag("transcription_recognize_failed", path=path, error=str(e))
+                diag("transcription_recognize_failed", chunk=chunk_id(path), error=str(e))
                 if not stop_event.is_set():
                     text_queue.put_nowait(f"[Transcribe error] {e}\n")
             finally:

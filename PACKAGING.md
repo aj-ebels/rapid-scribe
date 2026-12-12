@@ -127,19 +127,28 @@ When the built exe runs but nothing gets transcribed, the app writes a **diagnos
    `%APPDATA%\Meetings\diagnostic.log`  
    (e.g. `C:\Users\<You>\AppData\Roaming\Meetings\diagnostic.log`)
 3. **Read the last run.** You’ll see lines like:
+   - `--- start version=... os=...` — which app build and Windows version wrote the log.
    - `start_recording mode=...` — confirms which mode and devices were used.
    - `meeting_started` or `meeting_start_failed` — in Meeting mode, whether the mixer started.
-   - `chunk_queued` — audio chunks are being captured and queued.
+   - `chunk_flushed` (Meeting mode) / `chunk_queued` (other modes) — audio chunks are being captured. In Meeting mode, `mic_rms` and `loop_rms` show the mic and the call audio separately.
    - `transcription_model_loaded` or `transcription_model_load_failed` — model loaded or failed (e.g. not downloaded).
-   - `transcription_got_path` — worker received a WAV path (check `exists=True`).
-   - `transcription_ok` / `transcription_recognize_failed` — recognize step succeeded or threw.
+   - `transcription_ok` / `transcription_empty` / `transcription_skipped_low_rms` / `transcription_recognize_failed` — what happened to each chunk. `backlog` is how many chunks are waiting; a growing number means transcription is falling behind.
+   - `capture_stats` (once a minute) — mic and call-audio levels in dBFS, `loop_fill_pct` (share of call audio the loopback did not deliver), seconds of silence per side, read errors and reopens.
+   - `capture_read_error`, `capture_reopened`, `capture_reopen_failed` — a device failed and capture reopened. `capture_reopened` names the old and new devices when they differ.
+   - `device_watch_started`, `default_device_changed`, `home_device_lost` / `home_device_back` — Windows moved its default speaker or mic, or the device the recording started on dropped out and came back.
+   - `home_device_changed` — the default moved while the home device was still connected, so the new default became home. `home_kept_after_dropout` — the default moved right after a capture error, so it is treated as a dropout and home is kept.
+   - `device_route_missed` / `device_route_gave_up` — capture could not open the device the watcher wanted (PortAudio does not list it yet), so it used the default. It retries every 10 s and gives up after 3 tries until the watcher reports something new.
+   - `capture_notice` — the recording banner was shown (device changed, or no call audio for a minute).
+   - `capture_summary` — written at Stop: duration, reopens, device switches, seconds of silence per side.
 
 **Typical causes when nothing is transcribed:**
 
-- **No `chunk_queued`** → Capture is failing (device, permissions, or silence threshold). Check for `capture_error` or `meeting_start_failed`.
+- **No `chunk_flushed` / `chunk_queued`** → Capture is failing (device, permissions, or silence threshold). Check for `capture_error` or `meeting_start_failed`.
 - **`transcription_model_load_failed`** → Model not installed. Have the user open the **Models** tab and click **Download & install**.
-- **`transcription_got_path exists=False`** → WAV path not valid for the worker (e.g. temp dir difference). Check `chunk_write_failed` in the log.
+- **`transcription_chunk_missing`** → WAV path not valid for the worker (e.g. temp dir difference). Check `chunk_write_failed` in the log.
 - **`transcription_recognize_failed`** → ONNX/model error; the log will show the exception.
+- **Long runs of `transcription_skipped_low_rms` after a `capture_reopened` with `device_changed=True`** → capture moved to another device (for example a laptop's built-in speakers) while the call kept playing elsewhere. Look for `home_device_back` and a later `capture_reopened reason='device_route'`.
+- **`chunk_dropped_queue_full`** → transcription could not keep up and audio was dropped.
 
 You can also run with a console to see tracebacks: in `meetings.spec` set `console=True`, rebuild, and run the exe from a terminal.
 
