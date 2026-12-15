@@ -605,8 +605,8 @@ class AudioMixer:
             if level_cb is not None:
                 try:
                     loopback_rms = _rms32(loopback_mono)
-                    # Use raw mic RMS for the UI meter so AGC does not make silence look loud.
-                    level_cb(max(mic_rms_raw, loopback_rms))
+                    # The meter shows the leveled mic: the level that gets recorded and transcribed.
+                    level_cb(max(_rms32(mic_mono), loopback_rms))
                 except Exception as e:
                     log.debug("Level callback failed: %s", e)
 
