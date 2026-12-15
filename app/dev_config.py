@@ -16,7 +16,7 @@ QUICK REFERENCE
   VAD_MAX_CHUNK_SEC   (vad only) force-emit after this many seconds even with no pause
   VAD_SILENCE_SEC     (vad only) how long a pause in speech must be to trigger end of chunk
 
-  LEVELING_ENABLED    True  = apply AGC + limiter to mic signal before transcription
+  LEVELING_ENABLED    True  = apply speech-gated AGC + limiter to mic signal before transcription
                       False = raw mic (same processing as loopback, good for A/B)
 """
 from __future__ import annotations
@@ -67,14 +67,15 @@ VAD_SILENCE_SEC:   float = 0.5
 
 # ── Noise leveling ────────────────────────────────────────────────────────────
 #
-#  True   Apply AudioLeveler (automatic gain control + expander/limiter) to the
-#         microphone signal before transcription. Helps quiet laptop mics and
-#         very loud or reverberant rooms.
-#         Used for: Default input (both fixed and VAD modes), Meeting mic channel.
+#  True   Apply AudioLeveler (automatic gain control + limiter) to the microphone
+#         signal before transcription. The gain adapts only while someone is speaking
+#         (up to +30 dB) and holds otherwise, so quiet laptop mics are brought up and
+#         background noise alone is never boosted.
+#         Used for: Default input in VAD mode, Meeting mic channel.
 #         Loopback is never leveled regardless of this setting.
 #
 #  False  Raw mic signal — same pipeline as the Loopback path.
 #         Use this for direct A/B comparison with loopback, or when leveling
 #         is making things worse (e.g., boosting background noise too aggressively).
 #
-LEVELING_ENABLED: bool = False
+LEVELING_ENABLED: bool = True

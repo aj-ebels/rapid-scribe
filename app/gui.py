@@ -47,7 +47,7 @@ from .recording_route import (
     transcript_destination,
 )
 from . import dev_config as _dev_cfg
-from .audio_leveler import AudioLevelerConfig
+from .audio_leveler import build_leveler_config
 from .capture_health import NOTICE_INFO, NOTICE_WARN, capture_notice
 from .devices import list_audio_devices, list_loopback_devices, get_default_monitor_device, get_effective_audio_device
 from .prompts import load_prompts, add_prompt, update_prompt, delete_prompt, get_prompt_by_id, TRANSCRIPT_PLACEHOLDER, MANUAL_NOTES_PLACEHOLDER
@@ -800,7 +800,7 @@ def start_stop(app):
                 sample_rate=CAPTURE_SAMPLE_RATE_MEETING,
                 frames_per_read=FRAMES_PER_READ_MEETING,
                 gain=MIXER_GAIN_MEETING,
-                mic_leveler_config=_build_leveler_config(app.settings),
+                mic_leveler_config=build_leveler_config(app.settings),
             )
             def _push_level(rms):
                 try:
@@ -895,17 +895,6 @@ def start_stop(app):
         if getattr(app, "_stop_ctk", None) is not None and getattr(app, "start_btn", None) is not None:
             app.start_btn.configure(image=app._stop_ctk)
     poll_text_queue(app, app._poll_generation)
-
-
-def _build_leveler_config(settings):
-    cfg = AudioLevelerConfig()
-    cfg.enabled = bool(settings.get("audio_auto_level", True))
-    cfg.input_sensitivity = max(0.5, min(3.0, float(settings.get("input_sensitivity", 0.8))))
-    cfg.target_rms = max(0.01, min(0.2, float(settings.get("agc_target_rms", 0.035))))
-    cfg.max_gain_db = max(6.0, min(30.0, float(settings.get("agc_max_boost_db", 9.0))))
-    cfg.expander_enabled = bool(settings.get("audio_expander_enabled", True))
-    cfg.hangover_blocks = max(2, min(20, int(settings.get("audio_hangover_blocks", 6))))
-    return cfg
 
 
 def _open_edit_prompt_dialog(parent, prompt_id, on_saved, ui_pad, ui_radius, font_family, font_sizes, colors):

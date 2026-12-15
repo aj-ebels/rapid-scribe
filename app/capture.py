@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .diagnostic import chunk_id, write as diag
-from .audio_leveler import AudioLeveler, AudioLevelerConfig
+from .audio_leveler import AudioLeveler, build_leveler_config
 from .speech_detector import DIGITAL_SILENCE_RMS, PauseSplitter
 from . import dev_config
 import sounddevice as sd
@@ -46,18 +46,6 @@ def _pause_splitter() -> PauseSplitter:
         max(1.0, dev_config.VAD_MAX_CHUNK_SEC),
         max(0.1, dev_config.VAD_SILENCE_SEC),
     )
-
-
-def _build_leveler_config(leveler_settings: dict | None) -> AudioLevelerConfig:
-    leveler_settings = leveler_settings or {}
-    cfg = AudioLevelerConfig()
-    # dev_config.LEVELING_ENABLED is the authoritative on/off; settings values tune parameters only.
-    cfg.enabled = dev_config.LEVELING_ENABLED
-    cfg.input_sensitivity = max(0.5, min(3.0, float(leveler_settings.get("input_sensitivity", 0.8))))
-    cfg.target_rms = max(0.01, min(0.2, float(leveler_settings.get("agc_target_rms", 0.035))))
-    cfg.max_gain_db = max(6.0, min(30.0, float(leveler_settings.get("agc_max_boost_db", 9.0))))
-    cfg.expander_enabled = bool(leveler_settings.get("audio_expander_enabled", True))
-    return cfg
 
 
 def _take_front_mono_samples(buf: list, n_take: int) -> tuple[np.ndarray, list]:
@@ -180,7 +168,7 @@ def capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings
 
 def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=None, health_queue=None):
     """16 kHz mic capture, cut at pauses in speech.  Leveling from dev_config.LEVELING_ENABLED."""
-    leveler = AudioLeveler(_build_leveler_config(leveler_settings))
+    leveler = AudioLeveler(build_leveler_config(leveler_settings))
     splitter = _pause_splitter()
     block_queue: queue.Queue = queue.Queue(maxsize=200)
     BLOCK_SIZE = 512
@@ -196,11 +184,10 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
             pass  # drop block rather than stalling the audio thread
 
     def _flush(buf, buf_frames):
-        """Levelize, write WAV, and enqueue the accumulated buffer unless it is digital silence."""
+        """Write WAV and enqueue the accumulated (leveled) buffer unless it is digital silence."""
         if not buf or buf_frames == 0:
             return
         audio = np.concatenate(buf).astype(np.float32)
-        audio, stats = leveler.process(audio)
         rms = _rms32(audio)
         if rms < DIGITAL_SILENCE_RMS:
             return
@@ -212,8 +199,7 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
             chunk=chunk_id(wav_path),
             worker="default",
             rms_out=round(rms, 6),
-            gain_db=round(float(stats.get("gain_db", 0.0)), 2),
-            noise_floor=round(float(stats.get("noise_floor", 0.0)), 6),
+            gain_db=round(leveler.gain_db, 1),
         )
         try:
             chunk_queue.put((wav_path, rms), timeout=1.0)
@@ -237,6 +223,7 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
                     block = block_queue.get(timeout=0.3)
                 except queue.Empty:
                     continue
+                block = leveler.process(block, SAMPLE_RATE)
                 buf.append(block)
                 buf_frames += len(block)
                 if splitter.push(block):
@@ -246,7 +233,7 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
             # Drain remaining audio when recording stops
             while not block_queue.empty():
                 try:
-                    block = block_queue.get_nowait()
+                    block = leveler.process(block_queue.get_nowait(), SAMPLE_RATE)
                     buf.append(block)
                     buf_frames += len(block)
                 except queue.Empty:
