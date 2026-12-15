@@ -3136,15 +3136,13 @@ def main(splash_window=None):
     ctk.CTkLabel(settings_card, text="Audio leveling", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
     ctk.CTkLabel(
         settings_card,
-        text="Leveling on/off is a developer toggle — edit app/dev_config.py (LEVELING_ENABLED) and restart. Sensitivity and silence guard below are saved per-device for calibration.",
+        text="Rapid Scribe evens out your microphone while someone is speaking: a quiet mic is boosted by up to 30 dB, and background noise is never boosted. Input sensitivity sets how loud your voice is made.",
         font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         text_color="gray",
         wraplength=520,
         anchor="w",
         justify="left",
     ).pack(anchor="w", pady=(0, 6))
-    # Hidden var kept for calibration/profile code; on/off controlled by dev_config.LEVELING_ENABLED.
-    app.audio_auto_level_var = ctk.BooleanVar(value=True)
     app.input_sensitivity_var = ctk.DoubleVar(value=max(0.5, min(3.0, float(app.settings.get("input_sensitivity", 1.0)))))
     app.input_sensitivity_label_var = ctk.StringVar(value="")
     def _render_input_sensitivity_label():
@@ -3152,15 +3150,7 @@ def main(splash_window=None):
     _render_input_sensitivity_label()
     ctk.CTkLabel(settings_card, textvariable=app.input_sensitivity_label_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small)).pack(anchor="w")
     app.input_sensitivity_slider = ctk.CTkSlider(settings_card, from_=0.5, to=3.0, number_of_steps=50, variable=app.input_sensitivity_var, width=280)
-    app.input_sensitivity_slider.pack(anchor="w", pady=(0, 8))
-    app.min_rms_var = ctk.DoubleVar(value=max(0.001, min(0.05, float(app.settings.get("min_rms_transcribe", 0.005)))))
-    app.min_rms_label_var = ctk.StringVar(value="")
-    def _render_min_rms_label():
-        app.min_rms_label_var.set(f"Silence guard (skip below RMS): {app.min_rms_var.get():.4f}")
-    _render_min_rms_label()
-    ctk.CTkLabel(settings_card, textvariable=app.min_rms_label_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small)).pack(anchor="w")
-    app.min_rms_slider = ctk.CTkSlider(settings_card, from_=0.001, to=0.02, number_of_steps=38, variable=app.min_rms_var, width=280)
-    app.min_rms_slider.pack(anchor="w", pady=(0, UI_PAD_LG))
+    app.input_sensitivity_slider.pack(anchor="w", pady=(0, UI_PAD_LG))
 
     ctk.CTkLabel(settings_card, text="Capture mode", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
     ctk.CTkLabel(settings_card, text="Meeting = in-process mic + system audio (WASAPI loopback on Windows; PulseAudio/PipeWire monitor source on Linux). Loopback device below applies to Meeting mode.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, UI_PAD))
@@ -3186,94 +3176,6 @@ def main(splash_window=None):
     app.meeting_mic_var = ctk.StringVar(value="System Default")
     app.meeting_mic_menu = ctk.CTkOptionMenu(settings_card, values=["System Default", "Loading…"], variable=app.meeting_mic_var, width=400, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=lambda v: _apply_settings(app))
     app.meeting_mic_menu.pack(anchor="w", pady=(0, UI_PAD_LG))
-
-    profile_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-    profile_row.pack(fill="x", pady=(0, UI_PAD_LG))
-    app.calibration_status_var = ctk.StringVar(value="")
-    app.calibration_status_label = ctk.CTkLabel(profile_row, textvariable=app.calibration_status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", anchor="w")
-    app.calibration_status_label.pack(side="left", padx=(0, UI_PAD))
-
-    def _profile_key_for_selected_mic():
-        v = app.meeting_mic_var.get().strip() if getattr(app, "meeting_mic_var", None) else "System Default"
-        return f"meeting:{v or 'System Default'}"
-
-    def _save_profile_from_current_controls():
-        key = _profile_key_for_selected_mic()
-        profiles = dict(app.settings.get("audio_device_profiles", {}))
-        profiles[key] = {
-            "input_sensitivity": max(0.5, min(3.0, float(app.input_sensitivity_var.get()))),
-            "min_rms_transcribe": max(0.001, min(0.05, float(app.min_rms_var.get()))),
-            "audio_auto_level": bool(app.audio_auto_level_var.get()),
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        app.settings["audio_device_profiles"] = profiles
-
-    def _apply_saved_profile_for_selected_mic():
-        profiles = app.settings.get("audio_device_profiles", {})
-        p = profiles.get(_profile_key_for_selected_mic())
-        if not isinstance(p, dict):
-            messagebox.showinfo("No profile", "No saved profile for this microphone yet.", parent=root)
-            return
-        app.audio_auto_level_var.set(bool(p.get("audio_auto_level", app.audio_auto_level_var.get())))
-        app.input_sensitivity_var.set(max(0.5, min(3.0, float(p.get("input_sensitivity", app.input_sensitivity_var.get())))))
-        app.min_rms_var.set(max(0.001, min(0.05, float(p.get("min_rms_transcribe", app.min_rms_var.get())))))
-        _render_input_sensitivity_label()
-        _render_min_rms_label()
-        _apply_settings(app)
-        app.calibration_status_var.set("Applied saved profile.")
-
-    def _run_mic_calibration():
-        if app.running:
-            messagebox.showwarning("Stop recording first", "Stop the current recording before calibration.", parent=root)
-            return
-        dev_idx = None
-        meeting_val = app.meeting_mic_var.get()
-        if meeting_val and meeting_val != "System Default" and ":" in meeting_val:
-            try:
-                dev_idx = int(meeting_val.split(":")[0].strip())
-            except ValueError:
-                dev_idx = None
-        if not messagebox.askyesno(
-            "Mic calibration",
-            "Calibration takes about 13 seconds.\n\n1) Stay silent for 5 seconds.\n2) Speak normally for 8 seconds.\n\nStart now?",
-            parent=root,
-        ):
-            return
-        app.calibration_status_var.set("Calibrating: measuring silence (5s)...")
-
-        def worker():
-            try:
-                silence = sd.rec(int(SAMPLE_RATE * 5), samplerate=SAMPLE_RATE, channels=1, dtype=np.float32, device=dev_idx, blocking=True)
-                silence_rms = float(np.sqrt(np.mean(np.asarray(silence, dtype=np.float64) ** 2)))
-                root.after(0, lambda: app.calibration_status_var.set("Calibrating: speak normally (8s)..."))
-                speech = sd.rec(int(SAMPLE_RATE * 8), samplerate=SAMPLE_RATE, channels=1, dtype=np.float32, device=dev_idx, blocking=True)
-                speech_rms = float(np.sqrt(np.mean(np.asarray(speech, dtype=np.float64) ** 2)))
-                if speech_rms <= 1e-6:
-                    raise RuntimeError("No usable microphone signal detected.")
-                target = 0.06
-                sensitivity = max(0.5, min(3.0, target / max(speech_rms, 1e-6)))
-                min_rms = max(0.001, min(0.02, max(0.0012, silence_rms * 3.0)))
-
-                def done():
-                    app.input_sensitivity_var.set(sensitivity)
-                    app.min_rms_var.set(min_rms)
-                    app.audio_auto_level_var.set(True)
-                    _render_input_sensitivity_label()
-                    _render_min_rms_label()
-                    _save_profile_from_current_controls()
-                    _apply_settings(app)
-                    app.calibration_status_var.set(
-                        f"Calibration saved. Silence RMS={silence_rms:.4f}, Speech RMS={speech_rms:.4f}"
-                    )
-
-                root.after(0, done)
-            except Exception as e:
-                root.after(0, lambda: app.calibration_status_var.set(f"Calibration failed: {e}"))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    ctk.CTkButton(profile_row, text="Calibrate mic", width=106, height=30, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=_run_mic_calibration).pack(side="right")
-    ctk.CTkButton(profile_row, text="Apply saved profile", width=130, height=30, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_apply_saved_profile_for_selected_mic).pack(side="right", padx=(0, 8))
 
     ctk.CTkLabel(settings_card, text="Loopback device (used for Loopback mode and for Meeting mode)", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small, weight="bold")).pack(anchor="w", pady=(UI_PAD, 4))
     app.loopback_device_var = ctk.StringVar(value="System Default")
@@ -3327,21 +3229,16 @@ def main(splash_window=None):
             except ValueError:
                 pass
         _render_input_sensitivity_label()
-        _render_min_rms_label()
         app.settings = {
             **app.settings,
             "audio_mode": mode,
             "meeting_mic_device": meeting_idx,
             "loopback_device_index": loopback_idx,
             "input_sensitivity": max(0.5, min(3.0, float(app.input_sensitivity_var.get()))),
-            "min_rms_transcribe": max(0.001, min(0.05, float(app.min_rms_var.get()))),
-            "adaptive_audio_gating": True,
         }
-        _save_profile_from_current_controls()
         save_settings(app.settings)
 
     app.input_sensitivity_slider.configure(command=lambda _v: _apply_settings(app))
-    app.min_rms_slider.configure(command=lambda _v: _apply_settings(app))
 
     # Keep vars for internal status updates, but hide footer lines in the Transcript page UI.
     app.capture_dev_info_var = ctk.StringVar(value="Capture: … (loading…)")
