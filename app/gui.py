@@ -61,7 +61,6 @@ from .transcription import (
     download_transcription_model,
     start_transcription_subprocess,
     run_startup_check_worker,
-    queue_transcription_gate_reset,
 )
 from .capture import (
     capture_worker,
@@ -126,8 +125,8 @@ def _discard_pending_chunks(chunk_queue):
     while True:
         try:
             item = chunk_queue.get_nowait()
-            # item is (wav_path, rms), ("error", msg), or ("gate_reset",) — delete only real paths.
-            if isinstance(item, tuple) and len(item) >= 1 and isinstance(item[0], str) and item[0] not in ("error", "gate_reset"):
+            # item is (wav_path, rms) or ("error", msg) — delete only real paths.
+            if isinstance(item, tuple) and len(item) >= 1 and isinstance(item[0], str) and item[0] != "error":
                 try:
                     _Path(item[0]).unlink(missing_ok=True)
                 except Exception:
@@ -866,7 +865,6 @@ def start_stop(app):
         app.transcription_process = start_transcription_subprocess(
             app.chunk_queue, app.text_queue, app.transcription_stop_event, model_id
         )
-    queue_transcription_gate_reset(app.chunk_queue)
     base_loud = getattr(app, "_capturing_status_loud", "Recording & transcribing…")
     app._capturing_status_base = base_loud
     app.recording_meeting_id = start_recording_meeting(getattr(app, "current_meeting_id", None))

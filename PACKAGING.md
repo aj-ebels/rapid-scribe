@@ -132,7 +132,7 @@ When the built exe runs but nothing gets transcribed, the app writes a **diagnos
    - `meeting_started` or `meeting_start_failed` — in Meeting mode, whether the mixer started.
    - `chunk_flushed` (Meeting mode) / `chunk_queued` (other modes) — audio chunks are being captured. In Meeting mode, `mic_rms` and `loop_rms` show the mic and the call audio separately.
    - `transcription_model_loaded` or `transcription_model_load_failed` — model loaded or failed (e.g. not downloaded).
-   - `transcription_ok` / `transcription_empty` / `transcription_skipped_low_rms` / `transcription_recognize_failed` — what happened to each chunk. `backlog` is how many chunks are waiting; a growing number means transcription is falling behind.
+   - `transcription_ok` / `transcription_empty` / `transcription_skipped_no_speech` / `transcription_skipped_silence` / `transcription_recognize_failed` — what happened to each chunk. `speech_sec` is how much speech the voice detector found in it; a chunk with less than 0.3 s is skipped, and one that is digital silence (a muted or dead device) is skipped without looking. `backlog` is how many chunks are waiting; a growing number means transcription is falling behind.
    - `capture_stats` (once a minute) — mic and call-audio levels in dBFS, `loop_fill_pct` (share of call audio the loopback did not deliver), seconds of silence per side, read errors and reopens.
    - `capture_read_error`, `capture_reopened`, `capture_reopen_failed` — a device failed and capture reopened. `capture_reopened` names the old and new devices when they differ.
    - `device_watch_started`, `default_device_changed`, `home_device_lost` / `home_device_back` — Windows moved its default speaker or mic, or the device the recording started on dropped out and came back.
@@ -147,7 +147,7 @@ When the built exe runs but nothing gets transcribed, the app writes a **diagnos
 - **`transcription_model_load_failed`** → Model not installed. Have the user open the **Models** tab and click **Download & install**.
 - **`transcription_chunk_missing`** → WAV path not valid for the worker (e.g. temp dir difference). Check `chunk_write_failed` in the log.
 - **`transcription_recognize_failed`** → ONNX/model error; the log will show the exception.
-- **Long runs of `transcription_skipped_low_rms` after a `capture_reopened` with `device_changed=True`** → capture moved to another device (for example a laptop's built-in speakers) while the call kept playing elsewhere. Look for `home_device_back` and a later `capture_reopened reason='device_route'`.
+- **Long runs of `transcription_skipped_no_speech` or `transcription_skipped_silence` after a `capture_reopened` with `device_changed=True`** → capture moved to another device (for example a laptop's built-in speakers) while the call kept playing elsewhere. Look for `home_device_back` and a later `capture_reopened reason='device_route'`.
 - **`chunk_dropped_queue_full`** → transcription could not keep up and audio was dropped.
 
 You can also run with a console to see tracebacks: in `meetings.spec` set `console=True`, rebuild, and run the exe from a terminal.
