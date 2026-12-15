@@ -1,5 +1,5 @@
 """
-Audio capture: default input and loopback workers, silence detection, meeting-mode callback.
+Audio capture: default input and loopback workers, pause-based chunking, meeting-mode callback.
 """
 import os
 import sys
@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 
 from .diagnostic import chunk_id, write as diag
-from .audio_leveler import AudioLeveler, AudioLevelerConfig
+from .audio_leveler import AudioLeveler, build_leveler_config
+from .speech_detector import DIGITAL_SILENCE_RMS, PauseSplitter
 from . import dev_config
 import sounddevice as sd
 from scipy.io import wavfile
@@ -29,7 +30,6 @@ CAPTURE_SAMPLE_RATE_MEETING = 48000
 FRAMES_PER_READ_MEETING = 4096
 MIXER_GAIN_MEETING = 0.7
 CHUNK_PATH = Path(tempfile.gettempdir()) / "meetings_chunk.wav"
-SILENCE_RMS_THRESHOLD = 0.005
 
 
 def _rms32(chunk: np.ndarray) -> float:
@@ -40,22 +40,12 @@ def _rms32(chunk: np.ndarray) -> float:
     return float(np.sqrt(np.mean(buf * buf)))
 
 
-def _is_silent(chunk: np.ndarray, threshold: float = SILENCE_RMS_THRESHOLD) -> bool:
-    """True if chunk has very low energy (silence or negligible noise)."""
-    rms = _rms32(chunk)
-    return rms < threshold
-
-
-def _build_leveler_config(leveler_settings: dict | None) -> AudioLevelerConfig:
-    leveler_settings = leveler_settings or {}
-    cfg = AudioLevelerConfig()
-    # dev_config.LEVELING_ENABLED is the authoritative on/off; settings values tune parameters only.
-    cfg.enabled = dev_config.LEVELING_ENABLED
-    cfg.input_sensitivity = max(0.5, min(3.0, float(leveler_settings.get("input_sensitivity", 0.8))))
-    cfg.target_rms = max(0.01, min(0.2, float(leveler_settings.get("agc_target_rms", 0.035))))
-    cfg.max_gain_db = max(6.0, min(30.0, float(leveler_settings.get("agc_max_boost_db", 9.0))))
-    cfg.expander_enabled = bool(leveler_settings.get("audio_expander_enabled", True))
-    return cfg
+def _pause_splitter() -> PauseSplitter:
+    return PauseSplitter(
+        max(0.5, dev_config.VAD_MIN_CHUNK_SEC),
+        max(1.0, dev_config.VAD_MAX_CHUNK_SEC),
+        max(0.1, dev_config.VAD_SILENCE_SEC),
+    )
 
 
 def _take_front_mono_samples(buf: list, n_take: int) -> tuple[np.ndarray, list]:
@@ -114,9 +104,9 @@ def capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings
             mono = np.pad(mono.astype(np.float32), (0, chunk_samples - mono.size))
         else:
             mono = mono[:chunk_samples].astype(np.float32)
-        if _is_silent(mono):
-            return
         rms = _rms32(mono)
+        if rms < DIGITAL_SILENCE_RMS:
+            return
         audio_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
         wav_path = os.path.join(temp_dir, f"chunk_{uuid.uuid4().hex}.wav")
         wavfile.write(wav_path, SAMPLE_RATE, audio_int16)
@@ -177,16 +167,11 @@ def capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings
 
 
 def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=None, health_queue=None):
-    """16 kHz mic capture: VAD silence-based chunking.  Leveling from dev_config.LEVELING_ENABLED."""
-    leveler = AudioLeveler(_build_leveler_config(leveler_settings))
+    """16 kHz mic capture, cut at pauses in speech.  Leveling from dev_config.LEVELING_ENABLED."""
+    leveler = AudioLeveler(build_leveler_config(leveler_settings))
+    splitter = _pause_splitter()
     block_queue: queue.Queue = queue.Queue(maxsize=200)
-
-    # VAD / chunking parameters — all driven by dev_config
     BLOCK_SIZE = 512
-    MIN_CHUNK_FRAMES     = int(SAMPLE_RATE * max(0.5, dev_config.VAD_MIN_CHUNK_SEC))
-    MAX_CHUNK_FRAMES     = int(SAMPLE_RATE * max(1.0, dev_config.VAD_MAX_CHUNK_SEC))
-    SILENCE_TRIGGER_FRAMES = int(SAMPLE_RATE * max(0.1, dev_config.VAD_SILENCE_SEC))
-    HANGOVER_BLOCKS = 5
 
     temp_dir = os.path.join(os.environ.get("TEMP", tempfile.gettempdir()), "MeetingsChunks")
     os.makedirs(temp_dir, exist_ok=True)
@@ -199,14 +184,13 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
             pass  # drop block rather than stalling the audio thread
 
     def _flush(buf, buf_frames):
-        """Levelize, gate, write WAV, and enqueue the accumulated buffer."""
+        """Write WAV and enqueue the accumulated (leveled) buffer unless it is digital silence."""
         if not buf or buf_frames == 0:
             return
         audio = np.concatenate(buf).astype(np.float32)
-        audio, stats = leveler.process(audio)
         rms = _rms32(audio)
-        if rms < SILENCE_RMS_THRESHOLD * 0.5:
-            return  # skip effectively silent chunks
+        if rms < DIGITAL_SILENCE_RMS:
+            return
         audio_int16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
         wav_path = os.path.join(temp_dir, f"chunk_{uuid.uuid4().hex}.wav")
         wavfile.write(wav_path, SAMPLE_RATE, audio_int16)
@@ -215,8 +199,7 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
             chunk=chunk_id(wav_path),
             worker="default",
             rms_out=round(rms, 6),
-            gain_db=round(float(stats.get("gain_db", 0.0)), 2),
-            noise_floor=round(float(stats.get("noise_floor", 0.0)), 6),
+            gain_db=round(leveler.gain_db, 1),
         )
         try:
             chunk_queue.put((wav_path, rms), timeout=1.0)
@@ -225,9 +208,6 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
 
     buf = []
     buf_frames = 0
-    consecutive_silent = 0
-    noise_floor = SILENCE_RMS_THRESHOLD
-    hangover_left = 0
 
     try:
         with sd.InputStream(
@@ -243,42 +223,17 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
                     block = block_queue.get(timeout=0.3)
                 except queue.Empty:
                     continue
-
-                block_rms = _rms32(block)
-
-                # Adaptive noise floor (exponential moving average)
-                learn_upper = max(SILENCE_RMS_THRESHOLD * 5.0, noise_floor * 1.7)
-                if block_rms <= learn_upper:
-                    noise_floor = 0.96 * noise_floor + 0.04 * block_rms
-                adaptive_threshold = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.5)
-
-                # Hangover: hold the speech gate open for HANGOVER_BLOCKS after last voiced block
-                is_silent = block_rms < adaptive_threshold
-                if is_silent:
-                    if hangover_left > 0:
-                        hangover_left -= 1
-                        is_silent = False
-                else:
-                    hangover_left = HANGOVER_BLOCKS
-                    consecutive_silent = 0
-
+                block = leveler.process(block, SAMPLE_RATE)
                 buf.append(block)
                 buf_frames += len(block)
-                if is_silent:
-                    consecutive_silent += len(block)
-
-                # Emit conditions
-                if buf_frames >= MAX_CHUNK_FRAMES:
+                if splitter.push(block):
                     _flush(buf, buf_frames)
-                    buf, buf_frames, consecutive_silent = [], 0, 0
-                elif buf_frames >= MIN_CHUNK_FRAMES and consecutive_silent >= SILENCE_TRIGGER_FRAMES:
-                    _flush(buf, buf_frames)
-                    buf, buf_frames, consecutive_silent = [], 0, 0
+                    buf, buf_frames = [], 0
 
             # Drain remaining audio when recording stops
             while not block_queue.empty():
                 try:
-                    block = block_queue.get_nowait()
+                    block = leveler.process(block_queue.get_nowait(), SAMPLE_RATE)
                     buf.append(block)
                     buf_frames += len(block)
                 except queue.Empty:
@@ -320,22 +275,13 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
     else:
         chunk_samples_16k = 0  # unused in VAD path
 
-    # VAD tuning — only used when CHUNKING_MODE == "vad".
-    VAD_BLOCK_SIZE         = 512
-    VAD_MIN_FRAMES         = int(SAMPLE_RATE * max(0.5, dev_config.VAD_MIN_CHUNK_SEC))
-    VAD_MAX_FRAMES         = int(SAMPLE_RATE * max(1.0, dev_config.VAD_MAX_CHUNK_SEC))
-    VAD_SILENCE_FRAMES     = int(SAMPLE_RATE * max(0.1, dev_config.VAD_SILENCE_SEC))
-    VAD_HANGOVER_BLOCKS    = 5
-
     temp_dir = os.path.join(os.environ.get("TEMP", tempfile.gettempdir()), "MeetingsChunks")
     os.makedirs(temp_dir, exist_ok=True)
 
     def _emit(mono: np.ndarray, worker_tag: str):
         mono = np.clip(mono.astype(np.float32), -1.0, 1.0)
-        if _is_silent(mono):
-            return
         rms = _rms32(mono)
-        if rms < SILENCE_RMS_THRESHOLD * 0.5:
+        if rms < DIGITAL_SILENCE_RMS:
             return
         chunk_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
         wav_path = os.path.join(temp_dir, f"lb_{uuid.uuid4().hex}.wav")
@@ -359,42 +305,17 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
             fix_frames = sum(len(x) for x in fix_buf)
             _emit(mono, "loopback_fixed")
 
-    # VAD state (inline — mirrors capture_worker_vad)
-    vad_buf: list           = []
-    vad_buf_frames: int     = 0
-    vad_consecutive_silent  = 0
-    vad_noise_floor         = SILENCE_RMS_THRESHOLD
-    vad_hangover_left       = 0
+    # Pause-based state (same splitter as capture_worker_vad)
+    vad_splitter = _pause_splitter() if dev_config.CHUNKING_MODE == "vad" else None
+    vad_buf: list = []
 
     def _feed_vad(y: np.ndarray):
-        nonlocal vad_buf, vad_buf_frames, vad_consecutive_silent, vad_noise_floor, vad_hangover_left
-        for i in range(0, len(y), VAD_BLOCK_SIZE):
-            block = y[i : i + VAD_BLOCK_SIZE]
-            block_rms = _rms32(block)
-            learn_upper = max(SILENCE_RMS_THRESHOLD * 5.0, vad_noise_floor * 1.7)
-            if block_rms <= learn_upper:
-                vad_noise_floor = 0.96 * vad_noise_floor + 0.04 * block_rms
-            adaptive_threshold = max(SILENCE_RMS_THRESHOLD, vad_noise_floor * 2.5)
-            is_silent = block_rms < adaptive_threshold
-            if is_silent:
-                if vad_hangover_left > 0:
-                    vad_hangover_left -= 1
-                    is_silent = False
-            else:
-                vad_hangover_left = VAD_HANGOVER_BLOCKS
-                vad_consecutive_silent = 0
-            vad_buf.append(block)
-            vad_buf_frames += len(block)
-            if is_silent:
-                vad_consecutive_silent += len(block)
-            if vad_buf_frames >= VAD_MAX_FRAMES:
-                audio = np.concatenate(vad_buf).astype(np.float32)
-                vad_buf, vad_buf_frames, vad_consecutive_silent = [], 0, 0
-                _emit(audio, "loopback_vad")
-            elif vad_buf_frames >= VAD_MIN_FRAMES and vad_consecutive_silent >= VAD_SILENCE_FRAMES:
-                audio = np.concatenate(vad_buf).astype(np.float32)
-                vad_buf, vad_buf_frames, vad_consecutive_silent = [], 0, 0
-                _emit(audio, "loopback_vad")
+        nonlocal vad_buf
+        vad_buf.append(y)
+        if vad_splitter.push(y):
+            audio = np.concatenate(vad_buf).astype(np.float32)
+            vad_buf = []
+            _emit(audio, "loopback_vad")
 
     def _feed_16k(y: np.ndarray):
         if dev_config.CHUNKING_MODE == "vad":
@@ -428,7 +349,7 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
             _feed_16k(resample(pending, n_out).astype(np.float32))
             pending = np.array([], dtype=np.float32)
         if dev_config.CHUNKING_MODE == "vad":
-            if vad_buf_frames > 0:
+            if vad_buf:
                 _emit(np.concatenate(vad_buf).astype(np.float32), "loopback_vad")
         else:
             while fix_frames >= chunk_samples_16k:

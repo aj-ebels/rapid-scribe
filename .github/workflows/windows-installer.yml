@@ -107,6 +107,7 @@ jobs:
           $text = Get-Content -LiteralPath $log -Raw
           if ($text -notmatch "(?m)^OK\s*$") { throw "frozen smoke log did not end with OK" }
           if ($text -notmatch "nemo128\.onnx \d+") { throw "frozen smoke did not read nemo128.onnx" }
+          if ($text -notmatch "silero_vad\.onnx \d+") { throw "frozen smoke did not load silero_vad.onnx" }
 
       - name: Install Inno Setup
         shell: pwsh
@@ -190,6 +191,7 @@ jobs:
           else
             gh release create "$tag" "$asset" \
               --draft \
+              --target "$BUILD_SHA" \
               --title "$tag" \
               --notes "$(cat "$notes_file")"
           fi

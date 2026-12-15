@@ -4,7 +4,8 @@ Capture health: per-channel signal levels, silence timers, device switches.
 The mixers feed it one block at a time from the capture thread. It answers three needs:
 - the UI notice ("audio device changed", "no call audio for a minute"),
 - a once-a-minute `capture_stats` line in diagnostic.log, with mic and system audio
-  measured separately so a log can show which side went quiet,
+  measured separately so a log can show which side went quiet, and the mic leveler's
+  gain so it shows how much boost the mic needed,
 - a summary line when recording stops.
 Pure logic, no audio or Tk imports, so it is easy to test.
 """
@@ -60,6 +61,7 @@ class CaptureHealth:
         self._mic_silent_total = 0.0
         self._loop_silent_total = 0.0
         self._last_block_at = None
+        self._mic_gain_db = 0.0
         # Call audio was playing, then capture reopened, and none has been heard since.
         # Silence alone means nothing (an in-person meeting, a quiet stretch of a call).
         self._loop_ever_heard = False
@@ -70,8 +72,8 @@ class CaptureHealth:
             self.mic_name = str(mic_name or "")
             self.loop_name = str(loop_name or "")
 
-    def observe(self, mic_rms, loop_rms, loop_needed=0, loop_got=0, now=None) -> dict | None:
-        """One capture block, levels raw (before gain and leveling).
+    def observe(self, mic_rms, loop_rms, loop_needed=0, loop_got=0, now=None, mic_gain_db=0.0) -> dict | None:
+        """One capture block, levels raw (before gain and leveling), and the mic leveler's gain.
 
         Returns the last interval's stats once every HEARTBEAT_SEC, otherwise None.
         """
@@ -79,6 +81,7 @@ class CaptureHealth:
         with self._lock:
             dt = 0.0 if self._last_block_at is None else max(0.0, now - self._last_block_at)
             self._last_block_at = now
+            self._mic_gain_db = float(mic_gain_db)
             if mic_rms >= SILENCE_RMS:
                 self._mic_heard = now
             else:
@@ -158,6 +161,7 @@ class CaptureHealth:
             "blocks": iv.blocks,
             "mic_db": _db(math.sqrt(iv.mic_sq / n)),
             "mic_peak_db": _db(iv.mic_peak),
+            "mic_gain_db": round(self._mic_gain_db, 1),
             "loop_db": _db(math.sqrt(iv.loop_sq / n)),
             "loop_peak_db": _db(iv.loop_peak),
             "loop_fill_pct": round(100.0 * iv.loop_short / iv.loop_needed, 1) if iv.loop_needed else 0.0,

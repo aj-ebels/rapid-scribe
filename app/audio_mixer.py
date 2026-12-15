@@ -92,7 +92,6 @@ class AudioMixer:
         self._lock = threading.Lock()
         self._stereo_callback = None
         self._level_callback = None
-        self._health_callback = None
         # Time-aligned loopback: samples at loopback sample rate, consumed per block
         self._loopback_buffer = deque()
         self._loopback_buffer_samples = 0
@@ -487,11 +486,6 @@ class AudioMixer:
         with self._lock:
             self._level_callback = callback
 
-    def set_health_callback(self, callback):
-        """Set callable(status: dict) invoked from capture thread with signal-health info."""
-        with self._lock:
-            self._health_callback = callback
-
     def _run_capture(self):
         """
         The mic read returns only when frames are already buffered, so a device
@@ -540,7 +534,7 @@ class AudioMixer:
                     continue
                 mic_mono = _bytes_to_float_mono(mic_data, self._mic_channels)
                 mic_rms_raw = _rms32(mic_mono)
-                mic_mono, mic_stats = self._mic_leveler.process(mic_mono)
+                mic_mono = self._mic_leveler.process(mic_mono, self._mic_sample_rate or self.sample_rate)
                 self._mic_read_errors = 0
             except Exception as e:
                 if not self._running:
@@ -562,7 +556,6 @@ class AudioMixer:
                 n_out = max(1, int(round(n_native * float(self.sample_rate) / float(self._mic_sample_rate))))
                 mic_mono = resample(mic_mono, n_out).astype(np.float32)
             n_mic = len(mic_mono)
-            mic_rms = _rms32(mic_mono)
 
             # Drain all available loopback into the time-aligned buffer (non-blocking)
             try:
@@ -595,7 +588,9 @@ class AudioMixer:
             loopback_got = min(n_loopback_needed, self._loopback_buffer_samples)
             loopback_chunk = self._consume_loopback_chunk(n_loopback_needed)
             self._last_block_at = time.monotonic()
-            beat = self.health.observe(mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got)
+            beat = self.health.observe(
+                mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got, mic_gain_db=self._mic_leveler.gain_db
+            )
             if beat is not None:
                 diag("capture_stats", **beat)
 
@@ -607,28 +602,13 @@ class AudioMixer:
 
             with self._lock:
                 level_cb = self._level_callback
-                health_cb = self._health_callback
             if level_cb is not None:
                 try:
                     loopback_rms = _rms32(loopback_mono)
-                    # Use raw mic RMS for the UI meter so AGC does not make silence look loud.
-                    level_cb(max(mic_rms_raw, loopback_rms))
+                    # The meter shows the leveled mic: the level that gets recorded and transcribed.
+                    level_cb(max(_rms32(mic_mono), loopback_rms))
                 except Exception as e:
                     log.debug("Level callback failed: %s", e)
-            if health_cb is not None:
-                try:
-                    health_cb({
-                        "source": "meeting_mic",
-                        "rms_in": float(mic_stats.get("rms_in", mic_rms)),
-                        "rms_out": float(mic_stats.get("rms_out", mic_rms)),
-                        "noise_floor": float(mic_stats.get("noise_floor", 0.0)),
-                        "threshold": float(mic_stats.get("threshold", 0.0)),
-                        "gain_db": float(mic_stats.get("gain_db", 0.0)),
-                        "clip_count": int(mic_stats.get("clip_count", 0)),
-                        "active": bool(mic_stats.get("active", 0.0) >= 0.5),
-                    })
-                except Exception as e:
-                    log.debug("Health callback failed: %s", e)
 
             stereo = np.column_stack([
                 mic_mono * self.mic_gain,

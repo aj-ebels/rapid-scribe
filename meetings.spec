@@ -15,6 +15,8 @@ datas = [
     (os.path.join(SPEC_DIR, "themes"), "themes"),
     (os.path.join(SPEC_DIR, "assets", "icons"), "assets/icons"),
     (os.path.join(SPEC_DIR, "icon.ico"), "."),
+    # Silero VAD model and its license notice (app/speech_detector.py)
+    (os.path.join(SPEC_DIR, "app", "models"), "app/models"),
 ]
 # Bundle prompts.json if it exists (default prompts for first run)
 prompts_src = os.path.join(SPEC_DIR, "prompts.json")

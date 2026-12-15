@@ -224,3 +224,47 @@ def test_loopback_error_keeps_the_mic_block(monkeypatch):
     mixer._loopback_channels = 2
     mixer._run_capture()
     assert len(delivered) == blocks["read"]
+
+
+def test_level_meter_shows_the_leveled_mic(monkeypatch):
+    """A quiet laptop mic (speech at 0.001 RMS) moves the meter once the leveler has boosted it."""
+    import numpy as np
+    from scipy.signal import resample_poly
+
+    from tests.speech_samples import speech
+
+    AudioMixer = _mixer(monkeypatch)
+    x48 = resample_poly(speech(0.001, 0.0002), 3, 1).astype(np.float32)
+    pcm = (np.clip(x48, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+
+    class Mic:
+        def __init__(self):
+            self.pos = 0
+
+        def get_read_available(self):
+            return 4096
+
+        def read(self, n, exception_on_overflow=False):
+            data = pcm[self.pos:self.pos + 2 * n]
+            self.pos += 2 * n
+            if self.pos + 2 * n > len(pcm):
+                mixer._running = False
+            return data
+
+    class Loop:
+        def get_read_available(self):
+            return 0
+
+    levels = []
+    mixer = AudioMixer(sample_rate=48000, frames_per_read=4096)
+    mixer.set_level_callback(levels.append)
+    mixer._running = True
+    mixer._mic_stream = Mic()
+    mixer._loopback_stream = Loop()
+    mixer._mic_sample_rate = 48000
+    mixer._loopback_sample_rate = 48000
+    mixer._mic_channels = 1
+    mixer._run_capture()
+
+    settled = levels[len(levels) // 2:]
+    assert max(settled) > 0.02  # raw speech peaks stay near 0.003, below the meter's 0.003 floor

@@ -28,6 +28,15 @@ def test_frozen_smoke_reads_metadata_and_preprocessor(tmp_path, monkeypatch):
     assert text.strip().endswith("OK")
 
 
+def test_frozen_smoke_loads_the_vad_model(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAPID_SCRIBE_REQUIRE_FROZEN", raising=False)
+    log = tmp_path / "out.txt"
+    main(["--frozen-smoke", str(log)])
+    text = log.read_text(encoding="utf-8")
+    assert "ERROR silero_vad.onnx" not in text
+    assert any(line.startswith("silero_vad.onnx ") and int(line.split()[1]) > 0 for line in text.splitlines())
+
+
 def test_frozen_smoke_rejects_unfrozen_process_when_ci_requires_it(tmp_path, monkeypatch):
     monkeypatch.setenv("RAPID_SCRIBE_REQUIRE_FROZEN", "1")
     log = tmp_path / "out.txt"

@@ -13,8 +13,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-from .settings import DEFAULT_TRANSCRIPTION_MODEL, load_settings
+import numpy as np
+from scipy.io import wavfile
+
+from .settings import DEFAULT_TRANSCRIPTION_MODEL
 from .diagnostic import chunk_id, write as diag
+from .speech_detector import DIGITAL_SILENCE_RMS, speech_seconds
 from .transcript_join import repair_asr_text
 
 # Single default: used for dropdown default and for "Install model" (recommended model).
@@ -442,73 +446,24 @@ def uninstall_transcription_model(repo_id, revision_hashes):
         return False, str(e)
 
 
-# Default: chunks with RMS below this are not transcribed (reduces ASR hallucination on near-silence).
-# Can be overridden by settings["min_rms_transcribe"] (e.g. raise to 0.005–0.006 for noisier mics).
-MIN_RMS_TRANSCRIBE_DEFAULT = 0.005
-
-# Sentinel on chunk_queue: reset adaptive gate state at the start of each recording session.
-TRANSCRIPTION_GATE_RESET = ("gate_reset",)
-
-# Adaptive gate tuning — only learn the noise floor from quiet chunks (not speech-level loopback).
-_ADAPTIVE_LEARN_RMS_MULTIPLIER = 2.0
-_ADAPTIVE_THRESHOLD_MULTIPLIER = 2.5
-_ADAPTIVE_THRESHOLD_CAP_MULTIPLIER = 3.5
-_ADAPTIVE_NOISE_FLOOR_ALPHA = 0.05
+# A chunk with less speech than this is not sent to the ASR, which hallucinates on non-speech.
+MIN_SPEECH_SEC = 0.3
 
 
-def initial_transcription_noise_floor(min_rms: float) -> float:
-    """Starting noise floor when a recording session begins."""
-    return max(0.0025, float(min_rms))
+def should_transcribe(mono16k: np.ndarray) -> tuple[bool, str, float]:
+    """(keep, reason, speech_sec) for one 16 kHz chunk. reason is "speech", "silence" or "no_speech"."""
+    x = np.asarray(mono16k, dtype=np.float32)
+    if x.size == 0 or float(np.sqrt(np.mean(x * x))) < DIGITAL_SILENCE_RMS:
+        return False, "silence", 0.0
+    sec = speech_seconds(x)
+    if sec < MIN_SPEECH_SEC:
+        return False, "no_speech", sec
+    return True, "speech", sec
 
 
-def is_transcription_control_item(item) -> bool:
-    """True for queue control tuples (errors, gate resets), not audio chunks."""
-    return isinstance(item, tuple) and len(item) >= 1 and item[0] in ("error", TRANSCRIPTION_GATE_RESET[0])
-
-
-def update_transcription_gate(
-    min_rms: float,
-    noise_floor: float,
-    rms: float | None,
-    *,
-    adaptive_gate: bool,
-) -> tuple[float, float]:
-    """
-    Return (effective_min_rms, new_noise_floor).
-
-    Learns only from genuinely quiet chunks so meeting loopback speech (~0.03–0.05 RMS)
-    does not ratchet the gate closed over long calls.
-    """
-    floor = float(noise_floor)
-    base = float(min_rms)
-    if rms is None or not adaptive_gate:
-        return base, floor
-
-    learn_ceiling = base * _ADAPTIVE_LEARN_RMS_MULTIPLIER
-    if float(rms) <= learn_ceiling:
-        a = _ADAPTIVE_NOISE_FLOOR_ALPHA
-        floor = (1.0 - a) * floor + a * float(rms)
-        floor = max(0.0025, min(floor, learn_ceiling))
-
-    effective = max(base, floor * _ADAPTIVE_THRESHOLD_MULTIPLIER)
-    cap = base * _ADAPTIVE_THRESHOLD_CAP_MULTIPLIER
-    effective = min(effective, cap)
-    return effective, floor
-
-
-def queue_transcription_gate_reset(chunk_queue) -> None:
-    """Tell the transcription worker to reset adaptive gate state for a new recording."""
-    try:
-        chunk_queue.put_nowait(TRANSCRIPTION_GATE_RESET)
-    except queue.Full:
-        try:
-            chunk_queue.get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            chunk_queue.put_nowait(TRANSCRIPTION_GATE_RESET)
-        except queue.Full:
-            pass
+def _read_chunk(path) -> np.ndarray:
+    _sr, data = wavfile.read(path)
+    return data.astype(np.float32) / 32768.0
 
 
 def start_transcription_subprocess(chunk_queue, text_queue, stop_event, model_id=None):
@@ -546,73 +501,30 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
         if not stop_event.is_set():
             text_queue.put_nowait(f"[Transcribe error] Model load failed: {e}\n")
         return
-    min_rms = MIN_RMS_TRANSCRIBE_DEFAULT
-    min_rms_refresh_every_sec = 3.0
-    last_min_rms_refresh = 0.0
-    adaptive_gate = True
-    noise_floor = initial_transcription_noise_floor(min_rms)
-    gate_hangover_chunks = 0
-    hangover_left = 0
     last_emit_time = 0.0  # monotonic time of the last successful text emission
     while not stop_event.is_set():
         try:
             item = chunk_queue.get(timeout=1.0)
-            if item == TRANSCRIPTION_GATE_RESET or (
-                isinstance(item, tuple) and len(item) >= 1 and item[0] == TRANSCRIPTION_GATE_RESET[0]
-            ):
-                noise_floor = initial_transcription_noise_floor(min_rms)
-                hangover_left = 0
-                diag("transcription_gate_reset", noise_floor=round(noise_floor, 6))
-                continue
             if isinstance(item, tuple) and item[0] == "error":
                 diag("transcription_received_error", msg=item[1])
                 text_queue.put_nowait(("[Error] " + item[1] + "\n"))
                 continue
-            path = item[0] if isinstance(item, tuple) and len(item) >= 1 else item
+            path = item[0] if isinstance(item, tuple) else item
             rms = item[1] if isinstance(item, tuple) and len(item) >= 2 else None
-            now = time.monotonic()
-            if now - last_min_rms_refresh >= min_rms_refresh_every_sec:
-                cfg = load_settings()
-                cfg_min_rms = cfg.get("min_rms_transcribe", MIN_RMS_TRANSCRIBE_DEFAULT)
-                if not isinstance(cfg_min_rms, (int, float)) or cfg_min_rms <= 0:
-                    cfg_min_rms = MIN_RMS_TRANSCRIBE_DEFAULT
-                min_rms = max(0.001, min(0.05, float(cfg_min_rms)))
-                adaptive_gate = bool(cfg.get("adaptive_audio_gating", True))
-                gate_hangover_chunks = max(0, min(8, int(cfg.get("audio_gate_hangover_chunks", 0))))
-                last_min_rms_refresh = now
-            effective_min_rms, noise_floor = update_transcription_gate(
-                min_rms, noise_floor, rms, adaptive_gate=adaptive_gate
-            )
-            if rms is not None and rms < effective_min_rms:
-                if hangover_left > 0:
-                    hangover_left -= 1
-                else:
-                    diag(
-                        "transcription_skipped_low_rms",
-                        chunk=chunk_id(path),
-                        rms=rms,
-                        threshold=effective_min_rms,
-                        base_threshold=min_rms,
-                        noise_floor=round(noise_floor, 6),
-                    )
-                    try:
-                        Path(path).unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                    continue
-            else:
-                hangover_left = gate_hangover_chunks
-            if rms is not None and rms < effective_min_rms and hangover_left >= 0:
-                try:
-                    diag("transcription_hangover_keep", chunk=chunk_id(path), rms=rms, threshold=effective_min_rms)
-                except Exception:
-                    pass
             path_obj = Path(path)
-            path_exists = path_obj.exists()
-            if not path_exists:
+            if not path_obj.exists():
                 diag("transcription_chunk_missing", chunk=chunk_id(path))
                 continue
             try:
+                keep, reason, speech_sec = should_transcribe(_read_chunk(path_obj))
+                if not keep:
+                    diag(
+                        "transcription_skipped_" + reason,
+                        chunk=chunk_id(path),
+                        rms=None if rms is None else round(rms, 6),
+                        speech_sec=round(speech_sec, 2),
+                    )
+                    continue
                 result = model.recognize(path)
                 text = result if isinstance(result, str) else getattr(result, "text", str(result))
                 if text and isinstance(text, str) and text.strip():
@@ -627,10 +539,16 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                         chunk=chunk_id(path),
                         text_len=len(text),
                         gap=round(gap, 2),
+                        speech_sec=round(speech_sec, 2),
                         backlog=_backlog(chunk_queue),
                     )
                 else:
-                    diag("transcription_empty", chunk=chunk_id(path), backlog=_backlog(chunk_queue))
+                    diag(
+                        "transcription_empty",
+                        chunk=chunk_id(path),
+                        speech_sec=round(speech_sec, 2),
+                        backlog=_backlog(chunk_queue),
+                    )
             except Exception as e:
                 diag("transcription_recognize_failed", chunk=chunk_id(path), error=str(e))
                 if not stop_event.is_set():

@@ -1,8 +1,9 @@
-"""Headless check for the frozen app: package metadata and preprocessor data.
+"""Headless check for the frozen app: package metadata, preprocessor data, VAD model.
 
 Start fails with "No package metadata was found for onnx-asr" when dist-info
 was left out of the bundle. Importing onnx_asr hits that immediately.
 The preprocessor file is read the same way onnx_asr loads nemo128.onnx.
+The Silero VAD model is loaded and run once, as every recording does.
 """
 from __future__ import annotations
 
@@ -80,6 +81,17 @@ def _check() -> tuple[str, bool]:
         lines.append(f"nemo128.onnx {len(blob)}")
     except Exception as exc:
         lines.append(f"ERROR nemo128.onnx: {exc}")
+        ok = False
+
+    try:
+        import numpy as np
+
+        from .speech_detector import FRAME_SAMPLES, SpeechDetector, model_path
+
+        SpeechDetector().feed(np.zeros(FRAME_SAMPLES, dtype=np.float32))
+        lines.append(f"silero_vad.onnx {model_path().stat().st_size}")
+    except Exception as exc:
+        lines.append(f"ERROR silero_vad.onnx: {exc}")
         ok = False
 
     lines.append("OK" if ok else "FAIL")

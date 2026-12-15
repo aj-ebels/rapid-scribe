@@ -2,12 +2,10 @@
 """
 Automated VAD parameter sweep for transcription accuracy.
 
-Feeds a benchmark WAV file through the same inline VAD code used by the live app's
-loopback capture path, testing many parameter combinations without manual re-recording.
-Results are saved to fixtures/manual_eval/results/ and the comparison table is printed.
-
-The VAD logic here is a verbatim copy of the inline VAD in capture_worker_loopback
-(app/capture.py). If you change that code, update the _run_vad function here too.
+Feeds a benchmark WAV file through the same PauseSplitter the live app's capture
+paths use (app/speech_detector.py), testing many parameter combinations without
+manual re-recording. Results are saved to fixtures/manual_eval/results/ and the
+comparison table is printed.
 
 Usage
 -----
@@ -46,6 +44,10 @@ import numpy as np
 from scipy.io import wavfile
 from scipy.signal import resample as scipy_resample
 
+_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_ROOT))
+from app.speech_detector import DIGITAL_SILENCE_RMS, PauseSplitter  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Scenarios — edit this list to define which combinations to sweep
 # ---------------------------------------------------------------------------
@@ -73,7 +75,6 @@ SCENARIOS: list[dict] = [
 # Paths
 # ---------------------------------------------------------------------------
 
-_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_WAV = _ROOT / "samples" / "benchmark_sample.wav"
 _RESULTS_DIR = _ROOT / "fixtures" / "manual_eval" / "results"
 
@@ -82,9 +83,7 @@ _RESULTS_DIR = _ROOT / "fixtures" / "manual_eval" / "results"
 # ---------------------------------------------------------------------------
 
 SAMPLE_RATE = 16_000
-SILENCE_RMS_THRESHOLD = 0.005
-_VAD_BLOCK_SIZE = 512
-_VAD_HANGOVER_BLOCKS = 5
+_BLOCK_SIZE = 800  # 50 ms, the batch size capture_worker_loopback feeds its splitter
 
 
 def _rms(x: np.ndarray) -> float:
@@ -108,59 +107,19 @@ def _load_wav_16k_mono(path: Path) -> np.ndarray:
 
 
 def _run_vad(audio: np.ndarray, min_sec: float, max_sec: float, sil_sec: float) -> list[np.ndarray]:
-    """
-    Process audio through the same inline VAD as capture_worker_loopback (VAD mode).
-    Returns list of float32 chunks ready to be written to WAV and transcribed.
-
-    *** Keep this in sync with the inline VAD in app/capture.py ***
-    """
-    min_frames = int(SAMPLE_RATE * max(0.5, min_sec))
-    max_frames = int(SAMPLE_RATE * max(1.0, max_sec))
-    sil_frames = int(SAMPLE_RATE * max(0.1, sil_sec))
-
+    """Cut audio at pauses in speech, as capture_worker_loopback does in VAD mode."""
+    splitter = PauseSplitter(max(0.5, min_sec), max(1.0, max_sec), max(0.1, sil_sec))
     buf: list[np.ndarray] = []
-    buf_frames = 0
-    consecutive_silent = 0
-    noise_floor = SILENCE_RMS_THRESHOLD
-    hangover_left = 0
     chunks: list[np.ndarray] = []
-
-    for i in range(0, len(audio), _VAD_BLOCK_SIZE):
-        block = audio[i : i + _VAD_BLOCK_SIZE]
-        if block.size == 0:
-            continue
-        block_rms = _rms(block)
-
-        learn_upper = max(SILENCE_RMS_THRESHOLD * 5.0, noise_floor * 1.7)
-        if block_rms <= learn_upper:
-            noise_floor = 0.96 * noise_floor + 0.04 * block_rms
-        adaptive_threshold = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.5)
-
-        is_silent = block_rms < adaptive_threshold
-        if is_silent:
-            if hangover_left > 0:
-                hangover_left -= 1
-                is_silent = False
-        else:
-            hangover_left = _VAD_HANGOVER_BLOCKS
-            consecutive_silent = 0
-
+    for i in range(0, len(audio), _BLOCK_SIZE):
+        block = audio[i : i + _BLOCK_SIZE]
         buf.append(block)
-        buf_frames += len(block)
-        if is_silent:
-            consecutive_silent += len(block)
-
-        if buf_frames >= max_frames:
+        if splitter.push(block):
             chunks.append(np.concatenate(buf).astype(np.float32))
-            buf, buf_frames, consecutive_silent = [], 0, 0
-        elif buf_frames >= min_frames and consecutive_silent >= sil_frames:
-            chunks.append(np.concatenate(buf).astype(np.float32))
-            buf, buf_frames, consecutive_silent = [], 0, 0
-
-    if buf_frames > 0:
+            buf = []
+    if buf:
         chunks.append(np.concatenate(buf).astype(np.float32))
-
-    return [c for c in chunks if _rms(c) >= SILENCE_RMS_THRESHOLD * 0.5]
+    return [c for c in chunks if _rms(c) >= DIGITAL_SILENCE_RMS]
 
 
 def _run_fixed(audio: np.ndarray, duration_sec: float) -> list[np.ndarray]:
@@ -171,7 +130,7 @@ def _run_fixed(audio: np.ndarray, duration_sec: float) -> list[np.ndarray]:
         chunk = audio[start : start + chunk_samples]
         if len(chunk) < chunk_samples:
             chunk = np.pad(chunk, (0, chunk_samples - len(chunk)))
-        if _rms(chunk) >= SILENCE_RMS_THRESHOLD:
+        if _rms(chunk) >= DIGITAL_SILENCE_RMS:
             chunks.append(chunk.astype(np.float32))
     return chunks
 
@@ -208,7 +167,7 @@ def _scenario_header(s: dict) -> str:
             f"# VAD_MIN_CHUNK_SEC: float = {s['min']}\n"
             f"# VAD_MAX_CHUNK_SEC: float = {s['max']}\n"
             f"# VAD_SILENCE_SEC: float = {s['sil']}\n"
-            f"# mode: automated (vad inline replay)\n"
+            f"# mode: automated (vad pause-splitter replay)\n"
         )
     else:
         return (
@@ -273,7 +232,6 @@ def main(argv=None):
     print(f"  {duration:.1f}s at {SAMPLE_RATE} Hz mono")
 
     # ── Load transcription model (once) ─────────────────────────────────
-    sys.path.insert(0, str(_ROOT))
     print("Loading transcription model (first time may download)...")
     from app.transcription import get_transcription_model
     model = get_transcription_model()
