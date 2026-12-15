@@ -814,8 +814,6 @@ def start_stop(app):
                 asr_sample_rate=SAMPLE_RATE,
                 on_chunk_ready=lambda wav_path, rms: meeting_chunk_ready(app, wav_path, rms),
                 use_silence_chunking=use_silence,
-                leveler_config=_build_leveler_config(app.settings),
-                adaptive_silence=bool(app.settings.get("adaptive_audio_gating", True)),
             )
             if use_silence:
                 _recorder_kwargs.update(

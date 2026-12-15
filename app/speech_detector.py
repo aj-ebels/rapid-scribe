@@ -8,12 +8,14 @@ with its own recurrent state.
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import resample_poly
 
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512  # 32 ms at 16 kHz
@@ -46,6 +48,15 @@ def _get_session():
                 os.fspath(model_path()), sess_options=opts, providers=["CPUExecutionProvider"]
             )
         return _session
+
+
+def to_16k(mono: np.ndarray, rate: int) -> np.ndarray:
+    """One block of mono audio at `rate`, resampled for the detector."""
+    mono = np.asarray(mono, dtype=np.float32).reshape(-1)
+    if rate == SAMPLE_RATE:
+        return mono
+    g = math.gcd(int(rate), SAMPLE_RATE)
+    return resample_poly(mono, SAMPLE_RATE // g, int(rate) // g).astype(np.float32)
 
 
 class SpeechDetector:

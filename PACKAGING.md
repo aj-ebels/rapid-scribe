@@ -143,7 +143,7 @@ When the built exe runs but nothing gets transcribed, the app writes a **diagnos
 
 **Typical causes when nothing is transcribed:**
 
-- **No `chunk_flushed` / `chunk_queued`** → Capture is failing (device, permissions, or silence threshold). Check for `capture_error` or `meeting_start_failed`.
+- **No `chunk_flushed` / `chunk_queued`** → Capture is failing (device or permissions). Meeting mode writes every chunk; the other modes drop only digital silence. Check for `capture_error` or `meeting_start_failed`.
 - **`transcription_model_load_failed`** → Model not installed. Have the user open the **Models** tab and click **Download & install**.
 - **`transcription_chunk_missing`** → WAV path not valid for the worker (e.g. temp dir difference). Check `chunk_write_failed` in the log.
 - **`transcription_recognize_failed`** → ONNX/model error; the log will show the exception.

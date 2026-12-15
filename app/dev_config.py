@@ -8,13 +8,13 @@ Both Default input (mic) and Loopback always follow the same pathway — they st
 QUICK REFERENCE
 ---------------
   CHUNKING_MODE      "fixed"  slice audio into equal-length windows (best accuracy in eval)
-                     "vad"    slice at detected pauses (lower latency, may clip words)
+                     "vad"    slice at pauses in speech found by the Silero voice detector
 
   CHUNK_DURATION_SEC  window length in seconds for "fixed" mode only — no effect on VAD
 
   VAD_MIN_CHUNK_SEC   (vad only) don't emit until at least this many seconds have built up
   VAD_MAX_CHUNK_SEC   (vad only) force-emit after this many seconds even with no pause
-  VAD_SILENCE_SEC     (vad only) how long a quiet gap must be to trigger end of chunk
+  VAD_SILENCE_SEC     (vad only) how long a pause in speech must be to trigger end of chunk
 
   LEVELING_ENABLED    True  = apply AGC + limiter to mic signal before transcription
                       False = raw mic (same processing as loopback, good for A/B)
@@ -27,8 +27,9 @@ from __future__ import annotations
 #           Produces consistent windows with no word clipping at silence boundaries.
 #           Best accuracy in manual eval.
 #
-#  "vad"    Voice Activity Detection — listen for silence and use it as a natural
-#           sentence boundary before sending audio to the transcription model.
+#  "vad"    Voice Activity Detection — the Silero detector (app/speech_detector.py) marks
+#           each 32 ms as speech or not, at any mic level, and a pause in speech is used
+#           as a natural sentence boundary before sending audio to the transcription model.
 #           Lower latency but aggressive short windows can clip words mid-phrase.
 #           Tuned by VAD_MIN_CHUNK_SEC, VAD_MAX_CHUNK_SEC, VAD_SILENCE_SEC below.
 #
@@ -56,7 +57,7 @@ CHUNK_DURATION_SEC: float = 7.0
 #   Example: 10.0 means "always send every 10 seconds at most."
 #
 # VAD_SILENCE_SEC
-#   How many consecutive seconds of quiet audio trigger the end of a chunk.
+#   How many consecutive seconds without speech trigger the end of a chunk.
 #   Shorter = more responsive cuts; longer = waits longer for a "real" pause.
 #   Example: 0.45 means a 450 ms gap in speech triggers a cut.
 #

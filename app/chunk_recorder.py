@@ -4,8 +4,9 @@ saves each as a mono WAV at ASR sample rate (16 kHz), then invokes callback with
 
 Supports two chunking modes:
 - Fixed: emit every chunk_duration_sec seconds (sliding window; remainder kept).
-- Silence-based: emit when min chunk length is met and silence_duration_sec of
-  consecutive silence is seen, or when max chunk length is reached (no mid-chunk cuts).
+- Pause-based: emit when min chunk length is met and the speech detector has heard
+  silence_duration_sec of non-speech, or when max chunk length is reached.
+Every chunk is written; the transcription worker decides whether it holds speech.
 """
 
 import os
@@ -15,19 +16,12 @@ import uuid
 import numpy as np
 from scipy.io import wavfile
 from scipy.signal import resample
-from .audio_leveler import AudioLeveler, AudioLevelerConfig
 from .diagnostic import chunk_id, write as diag
+from .speech_detector import PauseSplitter, to_16k
 
 
 def _ensure_dir(path: str):
     os.makedirs(path, exist_ok=True)
-
-
-def _is_silent_block(stereo_frames: np.ndarray, threshold: float = 0.005) -> bool:
-    """True if the block has very low energy (mono RMS below threshold). 0.005 is intentional to reduce ASR hallucination on near-silence."""
-    mono = np.mean(stereo_frames, axis=1).astype(np.float64)
-    rms = np.sqrt(np.mean(mono ** 2))
-    return rms < threshold
 
 
 def _rms32(samples: np.ndarray) -> float:
@@ -41,10 +35,9 @@ def _rms32(samples: np.ndarray) -> float:
 class ChunkRecorder:
     """
     Receives stereo blocks (L=mic, R=loopback). In fixed mode: accumulates
-    chunk_duration_sec seconds per chunk (sliding window). In silence mode: accumulates
-    until min_chunk_sec is met and silence_duration_sec of silence is seen, or
-    max_chunk_sec is reached. Writes mono WAV at asr_sample_rate and invokes
-    on_chunk_ready(path).
+    chunk_duration_sec seconds per chunk (sliding window). In pause mode: accumulates
+    until a PauseSplitter over the mono downmix says to cut. Writes mono WAV at
+    asr_sample_rate and invokes on_chunk_ready(path, rms).
     """
 
     def __init__(
@@ -59,10 +52,6 @@ class ChunkRecorder:
         min_chunk_sec: float = 1.5,
         max_chunk_sec: float = 8.0,
         silence_duration_sec: float = 0.5,
-        silence_rms_threshold: float = 0.005,
-        leveler_config: AudioLevelerConfig | None = None,
-        adaptive_silence: bool = True,
-        silence_hangover_blocks: int = 4,
     ):
         self.sample_rate = sample_rate
         self.asr_sample_rate = asr_sample_rate
@@ -72,24 +61,11 @@ class ChunkRecorder:
         self._buffer_frames = 0
         self._lock = threading.Lock()
         _ensure_dir(self.temp_dir)
-        self._silence_hangover_blocks = max(0, int(silence_hangover_blocks))
-        self._silence_hangover_left = 0
-        self._adaptive_silence = bool(adaptive_silence)
-        self._noise_floor_rms = silence_rms_threshold
-        self._noise_floor_alpha = 0.04
-        self._leveler = AudioLeveler(leveler_config or AudioLevelerConfig())
-
-        self._use_silence_chunking = use_silence_chunking
+        self._splitter = None
         if use_silence_chunking:
-            self._min_chunk_frames = int(sample_rate * min_chunk_sec)
-            self._max_chunk_frames = int(sample_rate * max_chunk_sec)
-            self._silence_frames = int(sample_rate * silence_duration_sec)
-            self._silence_rms_threshold = silence_rms_threshold
-            self._consecutive_silent_frames = 0
-            self.chunk_frames = self._max_chunk_frames  # for flush() / fixed fallback
+            self._splitter = PauseSplitter(min_chunk_sec, max_chunk_sec, silence_duration_sec)
         else:
             self.chunk_frames = int(sample_rate * chunk_duration_sec)
-            self._min_chunk_frames = self._max_chunk_frames = self._silence_frames = 0
 
     def push_stereo(self, stereo_frames: np.ndarray):
         """Accept a block of stereo (frames x 2). When chunk condition is met, write WAV and callback."""
@@ -98,38 +74,12 @@ class ChunkRecorder:
         pending = None
         with self._lock:
             self._buffer.append(stereo_frames)
-            n = len(stereo_frames)
-            self._buffer_frames += n
+            self._buffer_frames += len(stereo_frames)
 
-            if self._use_silence_chunking:
+            if self._splitter is not None:
                 block = np.asarray(stereo_frames, dtype=np.float32)
-                block_mono = np.mean(block, axis=1) if block.ndim == 2 else block.reshape(-1)
-                block_rms = _rms32(block_mono)
-                if self._adaptive_silence:
-                    learn_upper = max(self._silence_rms_threshold * 5.0, self._noise_floor_rms * 1.7)
-                    if block_rms <= learn_upper:
-                        a = self._noise_floor_alpha
-                        self._noise_floor_rms = (1.0 - a) * self._noise_floor_rms + a * block_rms
-                    adaptive_threshold = max(self._silence_rms_threshold, self._noise_floor_rms * 2.6)
-                else:
-                    adaptive_threshold = self._silence_rms_threshold
-                is_silent_now = _is_silent_block(stereo_frames, adaptive_threshold)
-                if is_silent_now:
-                    if self._silence_hangover_left > 0:
-                        self._silence_hangover_left -= 1
-                        is_silent_now = False
-                else:
-                    self._silence_hangover_left = self._silence_hangover_blocks
-                    self._consecutive_silent_frames = 0
-                if is_silent_now:
-                    self._consecutive_silent_frames += n
-
-                if self._buffer_frames >= self._max_chunk_frames:
-                    pending = self._flush_full_buffer_locked()
-                elif (
-                    self._buffer_frames >= self._min_chunk_frames
-                    and self._consecutive_silent_frames >= self._silence_frames
-                ):
+                mono = np.mean(block, axis=1) if block.ndim == 2 else block.reshape(-1)
+                if self._splitter.push(to_16k(mono, self.sample_rate)):
                     pending = self._flush_full_buffer_locked()
             else:
                 if self._buffer_frames >= self.chunk_frames:
@@ -139,13 +89,12 @@ class ChunkRecorder:
             self._write_chunk(to_write, remainder_frames, pad_to_fixed=pad_to_fixed)
 
     def _flush_full_buffer_locked(self):
-        """Emit the entire buffer as one chunk (silence-based or max reached)."""
+        """Emit the entire buffer as one chunk (pause or max length reached)."""
         if self._buffer_frames == 0:
             return None
         concatenated = np.concatenate(self._buffer, axis=0)
         self._buffer.clear()
         self._buffer_frames = 0
-        self._consecutive_silent_frames = 0
         return concatenated, 0, False
 
     def _flush_fixed_chunk_locked(self):
@@ -190,7 +139,6 @@ class ChunkRecorder:
                 mono = (mic * (mic_rms / s) + loopback * (loop_rms / s)).astype(np.float32)
         else:
             mono = np.mean(to_write, axis=1).astype(np.float32)
-        mono, level_stats = self._leveler.process(mono)
         if self.sample_rate != self.asr_sample_rate:
             num_out = int(len(mono) * self.asr_sample_rate / self.sample_rate)
             mono = resample(mono, num_out).astype(np.float32)
@@ -211,10 +159,6 @@ class ChunkRecorder:
             mic_rms=round(mic_rms, 6) if mic_rms is not None else None,
             loop_rms=round(loop_rms, 6) if loop_rms is not None else None,
             remainder_frames=remainder_frames,
-            rms_in=round(float(level_stats.get("rms_in", 0.0)), 6),
-            rms_out=round(float(level_stats.get("rms_out", 0.0)), 6),
-            gain_db=round(float(level_stats.get("gain_db", 0.0)), 2),
-            noise_floor=round(float(level_stats.get("noise_floor", 0.0)), 6),
         )
         cb = self.on_chunk_ready
         if cb is not None:
@@ -230,7 +174,7 @@ class ChunkRecorder:
         pending = None
         with self._lock:
             if self._buffer_frames > 0:
-                if self._use_silence_chunking:
+                if self._splitter is not None:
                     pending = self._flush_full_buffer_locked()
                 else:
                     pending = self._flush_fixed_chunk_locked()
