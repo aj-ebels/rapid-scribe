@@ -25,11 +25,9 @@ def _db(ratio):
 def test_speech_reaches_target_and_gain_holds_through_the_silence_after(speech_rms):
     cfg = AudioLevelerConfig()
     leveler = AudioLeveler(cfg)
-    clean = speech(speech_rms)
-    out = _run(leveler, clean + noise(speech_rms / 5, len(clean) / 16000))
-    talking = np.repeat(clean != 0, 3)
-    talking[: len(talking) // 2] = False
-    level = float(np.sqrt(np.mean(out[talking] ** 2)))
+    out = _run(leveler, speech(speech_rms, speech_rms / 5))
+    settled = out[len(out) // 2:]
+    level = float(np.sqrt(np.mean(settled ** 2)))
     assert abs(_db(level / (cfg.target_rms * cfg.input_sensitivity))) < 6.0
 
     gain = leveler.gain_db
