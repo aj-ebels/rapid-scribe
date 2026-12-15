@@ -191,6 +191,7 @@ jobs:
           else
             gh release create "$tag" "$asset" \
               --draft \
+              --target "$BUILD_SHA" \
               --title "$tag" \
               --notes "$(cat "$notes_file")"
           fi
