@@ -1,7 +1,8 @@
 """
 AI prompt templates: JSON storage, CRUD, placeholder for transcript insertion.
-- Dev: read/write project prompts.json so edits show in the repo file.
-- Frozen: read/write app-data prompts.json; bundled prompts.json (under _MEIPASS) is copied on first run.
+- Dev: read/write project prompts.json (gitignored).
+- Frozen: read/write app-data prompts.json.
+Either way, app/default_prompts.json is copied there on first run.
 """
 import json
 import os
@@ -36,8 +37,8 @@ def _get_user_prompts_path():
 def _get_bundled_prompts_path():
     """Path to the shipped default prompts. When frozen, bundle is under _MEIPASS (_internal)."""
     if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "prompts.json"
-    return _BASE / "prompts.json"
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "app" / "default_prompts.json"
+    return Path(__file__).resolve().parent / "default_prompts.json"
 
 
 def load_prompts():

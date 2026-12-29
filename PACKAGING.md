@@ -9,7 +9,7 @@ This document explains how to build **Rapid Scribe** into a distributable execut
 - **Output:** A folder `dist/Rapid Scribe/` containing:
   - `Rapid Scribe.exe` — double-click to run
   - Python runtime and dependencies (no Python install needed on the user’s PC)
-  - `themes/`, `icon.ico`, and default `prompts.json`
+  - `themes/`, `icon.ico`, and the default prompts (`app/default_prompts.json`)
 - **User data:** On first run, the app creates `%APPDATA%\Meetings\` for settings, prompts, and API key. The exe can live in Program Files; settings remain writable.
 
 ## Prerequisites
@@ -167,10 +167,10 @@ You can also run with a console to see tracebacks: in `meetings.spec` set `conso
 
 ## Single-file build (optional)
 
-The default spec builds a **directory** (`dist/Rapid Scribe/`) so that `icon.ico` and `prompts.json` sit next to the exe (as your code expects).  
+The default spec builds a **directory** (`dist/Rapid Scribe/`) so that `icon.ico` and the default prompts sit next to the exe (as your code expects).  
 If you want a **single .exe** instead:
 
-- In `meetings.spec`, replace the `EXE` + `COLLECT` block with a single `EXE(..., onefile=True)` and include all binaries/datas in that `EXE`. Then theme and data paths will use the extracted `_MEIPASS` path (already handled in the GUI). You would still ship `prompts.json` and `icon.ico` next to the exe for first-run defaults, or copy them from the bundle at runtime.
+- In `meetings.spec`, replace the `EXE` + `COLLECT` block with a single `EXE(..., onefile=True)` and include all binaries/datas in that `EXE`. Then theme and data paths will use the extracted `_MEIPASS` path (already handled in the GUI).
 
 Keeping the **directory** build is usually simpler and avoids long startup (no unpack step).
 

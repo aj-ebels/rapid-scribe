@@ -94,5 +94,16 @@ def _check() -> tuple[str, bool]:
         lines.append(f"ERROR silero_vad.onnx: {exc}")
         ok = False
 
+    try:
+        from .prompts import _get_bundled_prompts_path, _load_prompts_from_path
+
+        names = [p["name"] for p in _load_prompts_from_path(_get_bundled_prompts_path())]
+        if not names:
+            raise RuntimeError("no default prompts")
+        lines.append(f"default prompts {len(names)}")
+    except Exception as exc:
+        lines.append(f"ERROR default prompts: {exc}")
+        ok = False
+
     lines.append("OK" if ok else "FAIL")
     return "\n".join(lines) + "\n", ok

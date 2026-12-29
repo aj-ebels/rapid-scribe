@@ -29,6 +29,8 @@ CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_DURATION_SEC)
 CAPTURE_SAMPLE_RATE_MEETING = 48000
 FRAMES_PER_READ_MEETING = 4096
 MIXER_GAIN_MEETING = 0.7
+# After Stop, how long to wait for the audio already recorded to be transcribed.
+STOP_DRAIN_SEC = 60.0
 CHUNK_PATH = Path(tempfile.gettempdir()) / "meetings_chunk.wav"
 
 
@@ -38,6 +40,22 @@ def _rms32(chunk: np.ndarray) -> float:
         return 0.0
     buf = np.asarray(chunk, dtype=np.float32)
     return float(np.sqrt(np.mean(buf * buf)))
+
+
+def _queue_chunk(chunk_queue, stop_event, wav_path, rms):
+    """Queue a chunk for transcription. Once Stop is pressed, wait longer: that chunk is the last words."""
+    try:
+        chunk_queue.put((wav_path, rms), timeout=STOP_DRAIN_SEC if stop_event.is_set() else 1.0)
+    except queue.Full:
+        _drop_chunk(wav_path)
+
+
+def _drop_chunk(wav_path):
+    diag("chunk_dropped_queue_full", chunk=chunk_id(wav_path))
+    try:
+        os.remove(wav_path)
+    except OSError:
+        pass
 
 
 def _pause_splitter() -> PauseSplitter:
@@ -116,10 +134,7 @@ def capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings
             worker="default_fixed",
             rms_out=round(rms, 6),
         )
-        try:
-            chunk_queue.put((wav_path, rms), timeout=1.0)
-        except queue.Full:
-            pass
+        _queue_chunk(chunk_queue, stop_event, wav_path, rms)
 
     try:
         with sd.InputStream(
@@ -201,10 +216,7 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
             rms_out=round(rms, 6),
             gain_db=round(leveler.gain_db, 1),
         )
-        try:
-            chunk_queue.put((wav_path, rms), timeout=1.0)
-        except queue.Full:
-            pass
+        _queue_chunk(chunk_queue, stop_event, wav_path, rms)
 
     buf = []
     buf_frames = 0
@@ -286,11 +298,8 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
         chunk_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
         wav_path = os.path.join(temp_dir, f"lb_{uuid.uuid4().hex}.wav")
         wavfile.write(wav_path, SAMPLE_RATE, chunk_int16)
-        try:
-            chunk_queue.put((wav_path, rms), timeout=1.0)
-            diag("chunk_queued", chunk=chunk_id(wav_path), worker=worker_tag, rms_out=round(rms, 6))
-        except queue.Full:
-            pass
+        diag("chunk_queued", chunk=chunk_id(wav_path), worker=worker_tag, rms_out=round(rms, 6))
+        _queue_chunk(chunk_queue, stop_event, wav_path, rms)
 
     # Fixed-window state
     fix_buf: list = []
@@ -445,13 +454,13 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
                 pass
 
 
-def meeting_chunk_ready(app, wav_path: str, rms: float = None):
-    """Callback from ChunkRecorder (in-process Meeting mode): queue WAV path and RMS for transcription."""
+def meeting_chunk_ready(app, wav_path: str, rms: float = None, wait_sec: float = 0.0):
+    """Callback from ChunkRecorder (in-process Meeting mode): queue WAV path and RMS for transcription.
+
+    wait_sec is 0 while recording (the audio thread must not block) and longer for the last chunk.
+    """
+    item = (wav_path, rms) if rms is not None else wav_path
     try:
-        app.chunk_queue.put_nowait((wav_path, rms) if rms is not None else wav_path)
+        app.chunk_queue.put(item, block=wait_sec > 0, timeout=wait_sec or None)
     except queue.Full:
-        diag("chunk_dropped_queue_full", chunk=chunk_id(wav_path))
-        try:
-            os.remove(wav_path)
-        except OSError:
-            pass
+        _drop_chunk(wav_path)

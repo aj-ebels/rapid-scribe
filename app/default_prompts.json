@@ -1,0 +1,7 @@
+[
+  {
+    "id": "default-call-summary",
+    "name": "Call Summary",
+    "prompt": "Summarize this call for someone who was not on it. Use only what is in the transcript and notes. If something is unclear or missing, leave it out; do not guess names, dates or numbers.\n\nFormat the summary in Markdown, ready to paste into Notion:\n\n## Overview\nTwo or three sentences: who met, what it was about, and the outcome.\n\n## Key points\nBullets grouped by topic, with the topic in bold. Keep specific names, figures and dates.\n\n## Decisions\nOne bullet per decision.\n\n## Action items\n- [ ] Task (owner, due date if one was given)\n\n## Open questions\nOne bullet per unresolved question.\n\nSkip any section that has nothing in it. The manual notes were typed by hand, so trust their spelling of names and terms over the transcript.\n\nManual notes:\n{{manual_notes}}\n\nTranscript:\n{{transcript}}\n"
+  }
+]
