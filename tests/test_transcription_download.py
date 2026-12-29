@@ -160,3 +160,13 @@ def test_uninstall_without_a_hugging_face_cache(monkeypatch, tmp_path):
     monkeypatch.setattr("huggingface_hub.scan_cache_dir", lambda: scan_cache_dir(tmp_path / "none"))
     monkeypatch.setattr(transcription, "_get_app_model_root", lambda: tmp_path / "models")
     assert transcription.uninstall_transcription_model() == (True, None)
+
+
+def test_download_progress_counts_the_furthest_bar_of_each_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(transcription, "_get_app_model_root", lambda: tmp_path)
+    monkeypatch.setattr(transcription, "_hub_progress", {})
+    written, received = (transcription._progress_recorder("a.onnx")(total=100, desc="x") for _ in range(2))
+    received.update(60)
+    written.update(20)
+    transcription._progress_recorder("b.onnx")(total=10, initial=4).update(1)
+    assert transcription.downloaded_model_bytes() == 65

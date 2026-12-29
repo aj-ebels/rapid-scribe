@@ -109,7 +109,7 @@ def test_join_while_away_uses_the_recording_tail_not_the_meeting_on_screen():
     assert away.widget_text == "xxx"
 
     paragraph = _route(
-        items=[("later", 7.0)],
+        items=[("later", 2.0)],
         tail="o",
         recording="A",
         shown="B",

@@ -35,7 +35,7 @@ from app.audio_leveler import AudioLeveler, build_leveler_config  # noqa: E402
 from app.capture import FRAMES_PER_READ_MEETING, MIXER_GAIN_MEETING, pause_splitter  # noqa: E402
 from app.chunk_recorder import ChunkRecorder  # noqa: E402
 from app.settings import load_settings  # noqa: E402
-from app.speech_detector import speech_seconds  # noqa: E402
+from app.speech_detector import measure_speech  # noqa: E402
 from app.transcription import MIN_SPEECH_SEC, should_transcribe  # noqa: E402
 
 RATE = 48000
@@ -87,8 +87,8 @@ def main(argv=None) -> int:
             mono = data.astype(np.float32) / 32768.0
             start = offset[0]
             offset[0] += len(mono)
-            keep, reason, speech_sec = should_transcribe(mono)
-            ref_sec = speech_seconds(ref16[start:start + len(mono)])
+            keep, reason, speech_sec, _lead, _trail = should_transcribe(mono)
+            ref_sec, _lead, _trail = measure_speech(ref16[start:start + len(mono)])
             rows.append((path, keep, ref_sec))
             print(
                 "chunk %2d  at %5.1fs  dur %5.2fs  rms %.5f  gain %+5.1f dB  speech %5.2fs  ref_speech %5.2fs  %s"

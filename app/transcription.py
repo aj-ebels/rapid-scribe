@@ -8,22 +8,23 @@ import queue
 import shutil
 import subprocess
 import sys
-import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from scipy.io import wavfile
 
 from .settings import DEFAULT_TRANSCRIPTION_MODEL
 from .diagnostic import chunk_id, write as diag
-from .speech_detector import DIGITAL_SILENCE_RMS, speech_seconds
-from .transcript_join import repair_asr_text
+from .speech_detector import DIGITAL_SILENCE_RMS, SAMPLE_RATE, measure_speech
+from .transcript_join import PARAGRAPH_PAUSE_SEC, repair_asr_text
 
 # Single default: used for dropdown default and for "Install model" (recommended model).
 PARAKEET_MODEL = DEFAULT_TRANSCRIPTION_MODEL
 STANDARD_TRANSCRIPTION_MODEL = DEFAULT_TRANSCRIPTION_MODEL
+STANDARD_MODEL_BYTES = 646_000_000  # download size, for the progress bar
 _parakeet_model = None
 _parakeet_model_id = None
 
@@ -225,6 +226,7 @@ def _download_url_to_file(url, dest):
 
 
 def _download_int8_repo_files_to_app_dir(model_id):
+    _hub_progress.clear()
     model_dir = _get_app_model_dir(model_id)
     model_dir.mkdir(parents=True, exist_ok=True)
     for filename in INT8_ONLY_FILES:
@@ -238,11 +240,32 @@ def _download_int8_repo_files_to_app_dir(model_id):
         raise RuntimeError("Direct download finished, but the local model folder is incomplete.")
 
 
+_hub_progress = {}  # file name -> bytes received by the Hugging Face client
+
+
+def _progress_recorder(filename):
+    """A silent tqdm class, which hf_hub_download calls as the bytes of one file arrive."""
+    from tqdm import tqdm
+
+    class Recorder(tqdm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **{**kwargs, "disable": True})
+
+        def update(self, n=1):
+            self.n += n
+            # Some downloads have two bars: bytes received and bytes written. The first is ahead.
+            _hub_progress[filename] = max(_hub_progress.get(filename, 0), self.n)
+
+    return Recorder
+
+
 def _download_int8_repo_files(model_id):
     from huggingface_hub import hf_hub_download
 
+    _hub_progress.clear()
     for filename in INT8_ONLY_FILES:
-        hf_hub_download(model_id, filename)
+        path = hf_hub_download(model_id, filename, tqdm_class=_progress_recorder(filename))
+        _hub_progress[filename] = os.path.getsize(path)
 
 
 def _download_transcription_model_once(model_id):
@@ -300,6 +323,11 @@ def _hub_model_dir(model_id):
     return Path(paths[0]).parent if all(isinstance(p, str) for p in paths) else None
 
 
+def downloaded_model_bytes(model_id=STANDARD_TRANSCRIPTION_MODEL):
+    """How much of a running download has arrived, whichever download method is in use."""
+    return max(sum(list(_hub_progress.values())), _get_dir_size(_get_app_model_dir(model_id)))
+
+
 def _installed_model_dir(model_id):
     return _get_app_model_dir(model_id) if _is_app_model_installed(model_id) else _hub_model_dir(model_id)
 
@@ -336,15 +364,23 @@ def uninstall_transcription_model(model_id=STANDARD_TRANSCRIPTION_MODEL):
 MIN_SPEECH_SEC = 0.3
 
 
-def should_transcribe(mono16k: np.ndarray) -> tuple[bool, str, float]:
-    """(keep, reason, speech_sec) for one 16 kHz chunk. reason is "speech", "silence" or "no_speech"."""
+class SpeechCheck(NamedTuple):
+    keep: bool
+    reason: str  # "speech", "silence" or "no_speech"
+    speech_sec: float
+    lead_sec: float  # quiet before the first speech
+    trail_sec: float  # quiet after the last speech
+
+
+def should_transcribe(mono16k: np.ndarray) -> SpeechCheck:
+    """Whether one 16 kHz chunk holds enough speech to transcribe."""
     x = np.asarray(mono16k, dtype=np.float32)
     if x.size == 0 or float(np.sqrt(np.mean(x * x))) < DIGITAL_SILENCE_RMS:
-        return False, "silence", 0.0
-    sec = speech_seconds(x)
-    if sec < MIN_SPEECH_SEC:
-        return False, "no_speech", sec
-    return True, "speech", sec
+        sec = x.size / SAMPLE_RATE
+        return SpeechCheck(False, "silence", 0.0, sec, sec)
+    speech_sec, lead_sec, trail_sec = measure_speech(x)
+    keep = speech_sec >= MIN_SPEECH_SEC
+    return SpeechCheck(keep, "speech" if keep else "no_speech", speech_sec, lead_sec, trail_sec)
 
 
 def _read_chunk(path) -> np.ndarray:
@@ -395,12 +431,13 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
         if not stop_event.is_set():
             text_queue.put_nowait(f"[Transcribe error] Model load failed: {e}\n")
         return
-    last_emit_time = 0.0  # monotonic time of the last successful text emission
+    quiet_sec = PARAGRAPH_PAUSE_SEC  # since the last transcribed words; a recording starts a new paragraph
     while not stop_event.is_set():
         try:
             item = chunk_queue.get(timeout=1.0)
             if isinstance(item, EndOfRecording):
                 text_queue.put_nowait(item)
+                quiet_sec = PARAGRAPH_PAUSE_SEC
                 continue
             if isinstance(item, tuple) and item[0] == "error":
                 diag("transcription_received_error", msg=item[1])
@@ -413,8 +450,10 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                 diag("transcription_chunk_missing", chunk=chunk_id(path))
                 continue
             try:
-                keep, reason, speech_sec = should_transcribe(_read_chunk(path_obj))
+                audio = _read_chunk(path_obj)
+                keep, reason, speech_sec, lead_sec, trail_sec = should_transcribe(audio)
                 if not keep:
+                    quiet_sec += len(audio) / SAMPLE_RATE
                     diag(
                         "transcription_skipped_" + reason,
                         chunk=chunk_id(path),
@@ -425,21 +464,20 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
                 result = model.recognize(path)
                 text = result if isinstance(result, str) else getattr(result, "text", str(result))
                 if text and isinstance(text, str) and text.strip():
-                    now = time.monotonic()
-                    gap = (now - last_emit_time) if last_emit_time > 0 else 0.0
-                    last_emit_time = now
-                    # Emit a (text, gap_seconds) tuple so the UI can join chunks intelligently.
+                    pause_sec = quiet_sec + lead_sec
+                    quiet_sec = trail_sec
                     text = repair_asr_text(text.strip())
-                    text_queue.put_nowait((text, gap))
+                    text_queue.put_nowait((text, pause_sec))
                     diag(
                         "transcription_ok",
                         chunk=chunk_id(path),
                         text_len=len(text),
-                        gap=round(gap, 2),
+                        pause=round(pause_sec, 2),
                         speech_sec=round(speech_sec, 2),
                         backlog=_backlog(chunk_queue),
                     )
                 else:
+                    quiet_sec += len(audio) / SAMPLE_RATE
                     diag(
                         "transcription_empty",
                         chunk=chunk_id(path),

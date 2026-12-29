@@ -49,8 +49,10 @@ from .capture_health import NOTICE_INFO, NOTICE_WARN, capture_notice
 from .devices import list_audio_devices, list_loopback_devices, get_default_monitor_device, get_effective_audio_device
 from .prompts import load_prompts, add_prompt, update_prompt, delete_prompt, get_prompt_by_id, TRANSCRIPT_PLACEHOLDER, MANUAL_NOTES_PLACEHOLDER
 from .transcription import (
+    STANDARD_MODEL_BYTES,
     STANDARD_TRANSCRIPTION_MODEL,
     is_model_installed,
+    downloaded_model_bytes,
     installed_model_size,
     uninstall_transcription_model,
     download_transcription_model,
@@ -257,6 +259,21 @@ def _text_for_meeting_action(app, subject_id):
     )
 
 
+def _follow_transcript(app):
+    """Show the end of the transcript, and keep showing it as new text arrives."""
+    app.log.see("end")
+    app._following_transcript = True
+    app._transcript_size = None
+
+
+def _check_following(app):
+    """Stop following once the user has scrolled up, and start again when they scroll back down."""
+    size = (app.log.winfo_width(), app.log.winfo_height())
+    if app._transcript_size in (None, size):  # a resize can hide the last line without any scrolling
+        app._following_transcript = app.log.dlineinfo("end-1c") is not None
+    app._transcript_size = size
+
+
 def _deliver_transcript_items(app, items):
     """Join new text from the transcription worker and add it to the recording meeting."""
     routed = _route_items(app, items)
@@ -266,8 +283,10 @@ def _deliver_transcript_items(app, items):
         _set_recording_transcript(app, routed.recording_transcript, routed.tail)
         return
     if routed.combined:
+        _check_following(app)
         app.log.insert("end", routed.combined)
-        app.log.see("end")
+        if app._following_transcript:
+            app.log.see("end")
     app._transcript_tail = routed.tail
 
 
@@ -288,7 +307,7 @@ def poll_text_queue(app, generation=None):
     """Called periodically from main thread to append new transcript text.
     Drains all available items then does a single insert/scroll.
 
-    Items from the transcription worker are (text, gap_seconds) tuples.
+    Items from the transcription worker are (text, pause_sec) tuples.
     Error/status strings are plain str ending with \\n and are passed through as-is.
     Transcription chunks are joined intelligently: space-separated for continuous speech,
     paragraph-separated (blank line) after long pauses or at the start of a new recording.
@@ -629,11 +648,12 @@ def start_stop(app):
         app._transcript_tail = log_content[-1] if log_content else ""
     except Exception:
         app._transcript_tail = ""
+    _follow_transcript(app)
     if not is_model_installed():
         messagebox.showinfo(
             "Transcription model required",
             "Before your first recording, you need to install the transcription model.\n\n"
-            "Go to the Models tab and click \"Download & install\" to download the recommended model (one-time setup, about 250 MB).",
+            "Go to the Model tab and click \"Download & install\" to download the recommended model (one-time setup, about 650 MB).",
             parent=app.root,
         )
         return
@@ -819,7 +839,7 @@ def main(splash_window=None):
         except Exception:
             pass
         splash_window = None
-    # Theme and scaling (model loads on first Start or when installing from Models tab)
+    # Theme and scaling (model loads on first Start or when installing from the Model tab)
     ctk.set_appearance_mode("dark")
     # When frozen (PyInstaller), use bundle root so themes/assets are found (onefile: _MEIPASS; onedir: exe dir)
     if getattr(sys, "frozen", False):
@@ -1248,12 +1268,14 @@ def main(splash_window=None):
     # Install block (shown when model is not installed)
     install_card = ctk.CTkFrame(models_card, fg_color=COLORS["card"], border_width=1)
     ctk.CTkLabel(install_card, text="Install the transcription model (required before first recording)", font=header_font).pack(anchor="w", padx=UI_PAD_LG, pady=(UI_PAD, 4))
-    ctk.CTkLabel(install_card, text="Recording and live transcription require a speech-to-text model. Download the model below once; after that you can start recording. Size: ~650 MB. Est. download time: 5-20 seconds.", text_color="gray", wraplength=1000, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, 4))
+    ctk.CTkLabel(install_card, text="You only need to download it once. Size: about 650 MB.", text_color="gray", wraplength=1000, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, 4))
     ctk.CTkLabel(install_card, text=f"Model: {STANDARD_TRANSCRIPTION_MODEL}", font=tiny_font, text_color="gray", wraplength=600, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, UI_PAD))
     install_row = ctk.CTkFrame(install_card, fg_color="transparent")
     install_row.pack(fill="x", padx=UI_PAD_LG, pady=(0, UI_PAD))
     def _do_install_standard_model():
         app.install_model_btn.configure(state="disabled")
+        progress_bar.pack(side="left", padx=UI_PAD)
+        progress_label.pack(side="left")
         result_holder = []
 
         def worker():
@@ -1262,20 +1284,27 @@ def main(splash_window=None):
 
         def check_done():
             if not result_holder:
+                done = min(downloaded_model_bytes(), STANDARD_MODEL_BYTES)
+                progress_bar.set(done / STANDARD_MODEL_BYTES)
+                progress_label.configure(text=f"{done / 1e6:.0f} of {STANDARD_MODEL_BYTES / 1e6:.0f} MB")
                 app.root.after(200, check_done)
                 return
             ok, err = result_holder[0]
             app.install_model_btn.configure(state="normal")
+            progress_bar.pack_forget()
+            progress_label.pack_forget()
             if ok:
                 refresh_models_tab()
                 update_model_status(app)
             else:
                 messagebox.showerror("Install failed", err or "Download failed.", parent=app.root)
         threading.Thread(target=worker, daemon=True).start()
-        app.root.after(200, check_done)
+        check_done()
 
     app.install_model_btn = ctk.CTkButton(install_row, text="Download & install", width=140, height=32, command=_do_install_standard_model)
     app.install_model_btn.pack(side="left")
+    progress_bar = ctk.CTkProgressBar(install_row, width=280)  # shown while downloading
+    progress_label = ctk.CTkLabel(install_row, text="", text_color="gray")
 
     # Installed block (shown when model is installed): status, size, uninstall
     installed_card = ctk.CTkFrame(models_card, fg_color=COLORS["card"], border_width=1)
@@ -1632,10 +1661,14 @@ def main(splash_window=None):
     def _ask_ai_input_has_text():
         return bool((app.ask_ai_input.get("1.0", "end") or "").strip())
 
+    ask_ai_waiting = set()  # ids of meetings with a question still being answered
+
+    def _ask_ai_can_send():
+        return _ask_ai_meeting_has_content() and _ask_ai_input_has_text() and app.current_meeting_id not in ask_ai_waiting
+
     def _ask_ai_update_send_state():
         has_meeting_content = _ask_ai_meeting_has_content()
-        has_input_text = _ask_ai_input_has_text()
-        app.ask_ai_send_btn.configure(state="normal" if (has_meeting_content and has_input_text) else "disabled")
+        app.ask_ai_send_btn.configure(state="normal" if _ask_ai_can_send() else "disabled")
         app.ask_ai_hint_var.set("Ask questions about this meeting." if has_meeting_content else "Add transcript, notes, or summary to use Ask AI.")
 
     def _ask_ai_scroll_at_bottom():
@@ -1652,8 +1685,8 @@ def main(splash_window=None):
         except AttributeError:
             pass
 
-    def _ask_ai_show_messages(messages):
-        was_at_bottom = _ask_ai_scroll_at_bottom()
+    def _ask_ai_show_messages(messages, to_bottom=False):
+        to_bottom = to_bottom or _ask_ai_scroll_at_bottom()
         for w in app.ask_ai_messages_scroll.winfo_children():
             w.destroy()
         for m in messages or []:
@@ -1676,7 +1709,9 @@ def main(splash_window=None):
             txt.pack(anchor="w", padx=10, pady=(0, 8), fill="x", expand=True)
             txt.insert("1.0", content)
             txt.configure(state="disabled")
-        if was_at_bottom:
+        if app.current_meeting_id in ask_ai_waiting:
+            ctk.CTkLabel(app.ask_ai_messages_scroll, text="Thinking\u2026", text_color="gray", anchor="w").pack(fill="x", padx=10, pady=4)
+        if to_bottom:
             root.update_idletasks()
             root.after(10, _ask_ai_scroll_to_bottom)
 
@@ -1727,8 +1762,9 @@ def main(splash_window=None):
         append_ai_chat_message(meeting, "user", user_text)
         _queue_meetings_save(app)
         messages_so_far = list(meeting["ai_chat_messages"])
-        _ask_ai_show_messages(messages_so_far)
-        app.ask_ai_send_btn.configure(state="disabled")
+        ask_ai_waiting.add(meeting["id"])
+        _ask_ai_show_messages(messages_so_far, to_bottom=True)
+        _ask_ai_update_send_state()
         result_holder = []
         history_for_api = [{"role": m.get("role"), "content": m.get("content")} for m in messages_so_far[:-1]]
         manual_notes_text = app.manual_notes.get("1.0", "end").strip()
@@ -1751,13 +1787,21 @@ def main(splash_window=None):
                 root.after(200, check_done)
                 return
             ok, out = result_holder[0]
-            app.ask_ai_send_btn.configure(state="normal" if (_ask_ai_meeting_has_content() and _ask_ai_input_has_text()) else "disabled")
+            ask_ai_waiting.discard(meeting["id"])
+            shown = app.current_meeting_id == meeting["id"]
             if ok:
                 append_ai_chat_message(meeting, "assistant", out)
                 _queue_meetings_save(app)
-                if app.current_meeting_id == meeting["id"]:
-                    _ask_ai_show_messages(meeting["ai_chat_messages"])
-            else:
+            elif shown and not _ask_ai_input_has_text():
+                # Put the question back in the box, ready to send again
+                meeting["ai_chat_messages"] = [m for m in meeting["ai_chat_messages"] if m is not messages_so_far[-1]]
+                _queue_meetings_save(app)
+                app.ask_ai_input.delete("1.0", "end")
+                app.ask_ai_input.insert("1.0", user_text)
+            if shown:
+                _ask_ai_show_messages(meeting["ai_chat_messages"])
+            _ask_ai_update_send_state()
+            if not ok:
                 messagebox.showerror("Ask AI failed", out, parent=root)
         threading.Thread(target=worker, daemon=True).start()
         root.after(200, check_done)
@@ -1770,7 +1814,7 @@ def main(splash_window=None):
     app.ask_ai_input.bind("<KeyRelease>", lambda e: app._ask_ai_update_send_state())
 
     def _ask_ai_on_return(event):
-        if _ask_ai_meeting_has_content() and _ask_ai_input_has_text():
+        if _ask_ai_can_send():
             _ask_ai_send(app)
             return "break"
         return None
@@ -1981,6 +2025,8 @@ def main(splash_window=None):
                 shown_transcript=transcript_content,
                 recording_tail=getattr(app, "_transcript_tail", "") or "",
             )
+            if meeting["id"] == recording_id:
+                _follow_transcript(app)
             app.summary_text.delete("1.0", "end")
             app.summary_text.insert("1.0", meeting.get("ai_summary") or "")
             app._update_generate_name_btn_state()

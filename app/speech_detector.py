@@ -89,10 +89,15 @@ class SpeechDetector:
         return probs
 
 
-def speech_seconds(mono16k: np.ndarray) -> float:
-    """Seconds of speech in a whole buffer, scored by a fresh detector."""
-    probs = SpeechDetector().feed(mono16k)
-    return float(np.count_nonzero(probs >= SPEECH_PROB)) * FRAME_SAMPLES / SAMPLE_RATE
+def measure_speech(mono16k: np.ndarray) -> tuple[float, float, float]:
+    """(speech_sec, lead_sec, trail_sec) of a whole buffer: how much is speech, and how long it is
+    quiet before the first speech and after the last. Scored by a fresh detector."""
+    total_sec = len(mono16k) / SAMPLE_RATE
+    speech = np.flatnonzero(SpeechDetector().feed(mono16k) >= SPEECH_PROB)
+    if not len(speech):
+        return 0.0, total_sec, total_sec
+    frame_sec = FRAME_SAMPLES / SAMPLE_RATE
+    return len(speech) * frame_sec, float(speech[0] * frame_sec), float(total_sec - (speech[-1] + 1) * frame_sec)
 
 
 class PauseSplitter:

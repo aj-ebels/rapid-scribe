@@ -12,7 +12,7 @@ Real-time meeting capture and transcription for Windows and Linux (and WSL2). Re
 
 ### One-time setup
 
-1. **Models** tab — download the transcription model (once, ~650 MB).
+1. **Model** tab — download the transcription model (once, ~650 MB).
 2. **Settings** tab — paste your **OpenAI API key** (create one [here](https://platform.openai.com/api-keys) and **Save** (optional but needed for AI Summary and Ask AI). Optionally pick OpenAI models for Summary, Ask AI, and export naming. Calls use your key and incur OpenAI usage; the app rate-limits requests to reduce accidental spam.
 3. For summaries, **Call Summary** is the default AI prompt (Notion-style output). Add your own prompts under **AI Prompts** if you like.
 
@@ -53,7 +53,7 @@ Meeting and loopback modes capture system audio from the PulseAudio/PipeWire **m
 
 **WSL2** — same as Linux; plain mic input works via WSLg. System-audio capture depends on what WSLg's PulseAudio exposes (often only `RDPSource`).
 
-On first run: download the model under **Models**, then drop an OpenAI key under **Settings** if you want the AI summarization and Q&A to function.
+On first run: download the model under **Model**, then drop an OpenAI key under **Settings** if you want the AI summarization and Q&A to function.
 
 ## ✨ Features
 

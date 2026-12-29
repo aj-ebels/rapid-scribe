@@ -39,6 +39,14 @@ class _Log:
     def see(self, _where):
         pass
 
+    def dlineinfo(self, _where):
+        return (0, 0, 0, 0, 0)
+
+    def winfo_width(self):
+        return 100
+
+    winfo_height = winfo_width
+
 
 class _Root:
     """Runs after() callbacks when pumped; time between them is not simulated."""
@@ -101,6 +109,7 @@ def app(tmp_path):
     a.start_btn, a.stop_btn, a.status_var = _Widget(), None, _Var()
     a._transcript_tail = ""
     a._save_meetings_queue = queue.Queue()
+    a._transcript_size = None
     a.transcription_process = _Proc()
     a.auto_generate_summary_when_stopping_var = _Var(True)
     a.summarized = []
@@ -116,8 +125,8 @@ def _worker(app, monkeypatch):
             return "final words"
 
     monkeypatch.setattr(transcription, "get_transcription_model", lambda _id: _Model())
-    monkeypatch.setattr(transcription, "_read_chunk", lambda _p: None)
-    monkeypatch.setattr(transcription, "should_transcribe", lambda _x: (True, "speech", 1.0))
+    monkeypatch.setattr(transcription, "_read_chunk", lambda _p: [])
+    monkeypatch.setattr(transcription, "should_transcribe", lambda _x: (True, "speech", 1.0, 0.0, 0.0))
     stop = threading.Event()
     threading.Thread(
         target=transcription.transcription_worker, args=(app.chunk_queue, app.text_queue, stop), daemon=True
@@ -189,6 +198,7 @@ def test_generated_name_goes_to_the_meeting_it_was_asked_for():
     a.meetings = [{"id": "A", "meeting_name": "Old A"}, {"id": "B", "meeting_name": "B"}]
     a.current_meeting_id, a.meeting_name_var = "B", _Var("B")
     a._save_meetings_queue = queue.Queue()
+    a._transcript_size = None
     a.refresh_sidebar_meetings_list = lambda: None
     gui._apply_generated_name(a, "A", "Budget call")
     assert a.meeting_name_var.get() == "B"

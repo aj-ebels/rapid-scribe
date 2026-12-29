@@ -19,6 +19,14 @@ class _Log:
     def see(self, _where):
         pass
 
+    def dlineinfo(self, _where):
+        return (0, 0, 0, 0, 0)
+
+    def winfo_width(self):
+        return 100
+
+    winfo_height = winfo_width
+
     def delete(self, _start, _end):
         self.text = ""
 
@@ -44,6 +52,7 @@ def _app():
     app._transcript_tail = "o"
     app._loading_meeting = False
     app._save_meetings_queue = queue.Queue()
+    app._transcript_size = None
     app.running = True
     app.settings = {"discreet_mode": False}
     return app
@@ -93,3 +102,20 @@ def test_text_for_a_deleted_recording_meeting_is_dropped():
     gui._deliver_transcript_items(app, [("orphan", 0.2)])
     assert app.log.text == "Notes"
     assert [m["transcript"] for m in app.meetings] == ["Hello", "Notes"]
+
+
+def test_new_text_does_not_scroll_when_the_user_has_scrolled_up():
+    app = _app()
+    app.current_meeting_id = "A"
+    seen = []
+    app.log.see = lambda where: seen.append(where)
+    app.log.dlineinfo = lambda _where: None  # the last line is out of view
+    gui._deliver_transcript_items(app, [("one", 0.2)])
+    assert seen == []
+    app.log.dlineinfo = lambda _where: (0, 0, 0, 0, 0)
+    gui._deliver_transcript_items(app, [("two", 0.2)])
+    assert seen == ["end"]
+    app.log.winfo_width = lambda: 50  # a resize pushed the last line out of view
+    app.log.dlineinfo = lambda _where: None
+    gui._deliver_transcript_items(app, [("three", 0.2)])
+    assert seen == ["end", "end"]
