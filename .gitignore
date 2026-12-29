@@ -3,6 +3,7 @@ build/
 dist/
 installer_output/
 prompts.json
+single_instance.lock
 meetings.json
 .env
 __pycache__/

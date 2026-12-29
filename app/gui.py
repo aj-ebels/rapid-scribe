@@ -2,7 +2,6 @@
 GUI and app controller: CustomTkinter window, tabs, start/stop recording, prompts dialog.
 """
 import copy
-import math
 import multiprocessing
 import sys
 import queue
@@ -15,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import customtkinter as ctk
 import sounddevice as sd
-from tkinter import messagebox, filedialog, Canvas, Scrollbar, Toplevel, Label as TkLabel, simpledialog, PhotoImage
+from tkinter import messagebox, filedialog, simpledialog, PhotoImage
 
 try:
     from PIL import Image as PILImage
@@ -26,7 +25,6 @@ from . import __version__ as app_version
 from .settings import load_settings, save_settings, AUDIO_MODE_DEFAULT, AUDIO_MODE_LOOPBACK, AUDIO_MODE_MEETING
 from .discreet_mode import (
     is_discreet,
-    pulse_allowed,
     should_refresh_idle_status,
     status_for_capture_state,
     volume_meter_visible,
@@ -39,35 +37,31 @@ from .recording_route import (
     deletion_stops_recording,
     must_flush_widget_before_leave,
     named_capture_status,
-    pulse_on_shown_transcript,
     route_transcript_segment,
+    show_recording_border,
     start_recording_meeting,
     tail_after_clear,
     tail_after_show,
     transcript_destination,
 )
-from . import dev_config as _dev_cfg
 from .audio_leveler import build_leveler_config
 from .capture_health import NOTICE_INFO, NOTICE_WARN, capture_notice
 from .devices import list_audio_devices, list_loopback_devices, get_default_monitor_device, get_effective_audio_device
 from .prompts import load_prompts, add_prompt, update_prompt, delete_prompt, get_prompt_by_id, TRANSCRIPT_PLACEHOLDER, MANUAL_NOTES_PLACEHOLDER
 from .transcription import (
     STANDARD_TRANSCRIPTION_MODEL,
-    get_transcription_model,
-    is_transcription_model_loaded,
-    clear_transcription_model_cache,
-    list_installed_transcription_models,
+    is_model_installed,
+    installed_model_size,
     uninstall_transcription_model,
     download_transcription_model,
     start_transcription_subprocess,
-    run_startup_check_worker,
     EndOfRecording,
 )
 from .capture import (
     capture_worker,
     capture_worker_loopback,
     meeting_chunk_ready,
-    CHUNK_DURATION_SEC,
+    pause_splitter,
     CAPTURE_SAMPLE_RATE_MEETING,
     FRAMES_PER_READ_MEETING,
     MIXER_GAIN_MEETING,
@@ -111,8 +105,29 @@ else:
     from .audio_mixer_sd import AudioMixerSD as AudioMixer
 from .chunk_recorder import ChunkRecorder
 
-# Live transcript “roll in”: one code point per tick (ms between ticks).
-TRANSCRIPT_TYPEWRITER_MS = 10
+UI_PAD = 12
+UI_PAD_LG = 16
+COLORS = {
+    "sidebar": ("gray88", "gray18"),
+    "card": ("gray92", "gray18"),
+    "header": ("gray92", "gray18"),
+    "primary_fg": ("#3B76FB", "#3B76FB"),
+    "primary_hover": ("#2d65e8", "#2d65e8"),
+    "danger_fg": ("#c62828", "#b71c1c"),
+    "danger_hover": ("#d32f2f", "#c62828"),
+    "secondary_fg": ("gray70", "gray35"),
+    "secondary_hover": ("gray60", "gray45"),
+    "textbox_bg": ("gray97", "gray14"),
+    "prompt_item_bg": ("gray90", "gray22"),
+}
+# Outline of the transcript box while recording, and of the summary box while generating
+RECORDING_BORDER = "#d66"
+GENERATING_BORDER = "#6ad"
+
+
+def secondary_button(master, **kwargs):
+    """Grey button. A plain CTkButton is the blue one; that, fonts and corners come from the theme file."""
+    return ctk.CTkButton(master, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], **kwargs)
 
 
 def _discard_pending_chunks(chunk_queue):
@@ -152,16 +167,6 @@ def _discard_pending_text(text_queue):
             break
     if discarded:
         diag("text_queue_drained", discarded=discarded)
-
-
-def _cancel_transcript_typewriter_timer(app):
-    aid = getattr(app, "_transcript_typewriter_after_id", None)
-    if aid is not None:
-        try:
-            app.root.after_cancel(aid)
-        except Exception:
-            pass
-    app._transcript_typewriter_after_id = None
 
 
 def _drain_meetings_save_queue(app):
@@ -274,17 +279,8 @@ def _route_items(app, items):
 
 
 def _text_for_meeting_action(app, subject_id):
-    """Transcript for summary, export, copy, or Ask AI.
-
-    Flushes the typewriter first when the box on screen is the recording,
-    so the action sees text that has arrived but not finished animating.
-    """
-    rec_id = getattr(app, "recording_meeting_id", None)
+    """Transcript for summary, export, copy, or Ask AI."""
     shown = getattr(app, "current_meeting_id", None)
-    if subject_id and subject_id == shown and must_flush_widget_before_leave(
-        recording_meeting_id=rec_id, leaving_meeting_id=shown
-    ):
-        flush_transcript_typewriter_immediate(app)
     meeting = get_meeting_by_id(getattr(app, "meetings", None) or [], subject_id) if subject_id else None
     widget = _transcript_widget_text(app) if subject_id and subject_id == shown else ""
     stored = ((meeting or {}).get("transcript") or "") if meeting else ""
@@ -296,66 +292,18 @@ def _text_for_meeting_action(app, subject_id):
     )
 
 
-def _emit_plain_transcript(app, text, tail):
-    """Write an already-joined string to the recording meeting (no re-join)."""
-    if not text:
-        app._transcript_tail = tail
+def _deliver_transcript_items(app, items):
+    """Join new text from the transcription worker and add it to the recording meeting."""
+    routed = _route_items(app, items)
+    if routed.destination == DEST_DROP:
         return
-    rec_id, meeting, shown, stored = _recording_binding(app)
-    dest = transcript_destination(
-        recording_meeting_id=rec_id,
-        shown_meeting_id=shown,
-        recording_meeting_exists=meeting is not None,
-    )
-    if dest == DEST_DROP:
-        return
-    if dest == DEST_STORE:
-        _set_recording_transcript(app, (stored or "") + text, tail)
-        return
-    log = getattr(app, "log", None)
-    if log is not None:
-        try:
-            log.insert("end", text)
-            log.see("end")
-        except Exception:
-            pass
-    app._transcript_tail = tail
-
-
-def _apply_routed_segment(app, routed, *, animate):
-    if routed.destination == DEST_DROP or not routed.combined:
-        if routed.destination != DEST_DROP:
-            app._transcript_tail = routed.tail
-        return
-    if routed.destination == DEST_STORE:
+    if routed.destination == DEST_STORE and routed.combined:
         _set_recording_transcript(app, routed.recording_transcript, routed.tail)
         return
-    if animate:
-        app._transcript_typewriter_buffer = routed.combined
-        app._transcript_typewriter_index = 0
-        app._transcript_typewriter_segment_tail = routed.tail
-        _tick_transcript_typewriter(app)
-        return
-    _emit_plain_transcript(app, routed.combined, routed.tail)
-
-
-def _transcript_typewriter_flush_backlog_now(app):
-    """Append any pending joined backlog immediately (no animation). Updates _transcript_tail."""
-    backlog = getattr(app, "_transcript_text_backlog", None)
-    if not backlog:
-        return
-    items = list(backlog)
-    backlog.clear()
-    _apply_routed_segment(app, _route_items(app, items), animate=False)
-
-
-def _finish_transcript_typewriter_segment(app):
-    app._transcript_typewriter_after_id = None
-    app._transcript_tail = getattr(app, "_transcript_typewriter_segment_tail", "\n")
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
-    _process_transcript_text_backlog(app)
+    if routed.combined:
+        app.log.insert("end", routed.combined)
+        app.log.see("end")
+    app._transcript_tail = routed.tail
 
 
 def _apply_generated_name(app, meeting_id, name):
@@ -369,63 +317,6 @@ def _apply_generated_name(app, meeting_id, name):
     update_meeting_fields(meeting, meeting_name=name)
     _queue_meetings_save(app)
     app.refresh_sidebar_meetings_list()
-
-
-def _tick_transcript_typewriter(app):
-    app._transcript_typewriter_after_id = None
-    buf = getattr(app, "_transcript_typewriter_buffer", "")
-    i = getattr(app, "_transcript_typewriter_index", 0)
-    if i >= len(buf):
-        _finish_transcript_typewriter_segment(app)
-        return
-    ch = buf[i]
-    try:
-        app.log.insert("end", ch)
-        app.log.see("end")
-    except Exception:
-        pass
-    app._transcript_typewriter_index = i + 1
-    app._transcript_typewriter_after_id = app.root.after(
-        TRANSCRIPT_TYPEWRITER_MS,
-        lambda: _tick_transcript_typewriter(app),
-    )
-
-
-def _process_transcript_text_backlog(app):
-    """If not currently animating, join backlog and deliver it to the recording meeting."""
-    if getattr(app, "_transcript_typewriter_after_id", None) is not None:
-        return
-    backlog = getattr(app, "_transcript_text_backlog", None)
-    if not backlog:
-        return
-    items = list(backlog)
-    backlog.clear()
-    _apply_routed_segment(app, _route_items(app, items), animate=True)
-
-
-def flush_transcript_typewriter_immediate(app):
-    """Cancel animation; append any partial segment and pending backlog in one go (e.g. on Stop)."""
-    _cancel_transcript_typewriter_timer(app)
-    buf = getattr(app, "_transcript_typewriter_buffer", "")
-    i = getattr(app, "_transcript_typewriter_index", 0)
-    rest = buf[i:] if buf and i < len(buf) else ""
-    segment_tail = getattr(app, "_transcript_typewriter_segment_tail", "\n")
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
-    if rest:
-        _emit_plain_transcript(app, rest, segment_tail)
-    _transcript_typewriter_flush_backlog_now(app)
-
-
-def cancel_transcript_typewriter_discard_pending(app):
-    """Stop animation and drop buffered queue items without writing them (clear / load meeting)."""
-    _cancel_transcript_typewriter_timer(app)
-    if getattr(app, "_transcript_text_backlog", None) is not None:
-        app._transcript_text_backlog.clear()
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
 
 
 def poll_text_queue(app, generation=None):
@@ -452,8 +343,7 @@ def poll_text_queue(app, generation=None):
     all_text_in = any(isinstance(i, EndOfRecording) and i.session == generation for i in items)
     items = [i for i in items if not isinstance(i, EndOfRecording)]
     if items:
-        app._transcript_text_backlog.extend(items)
-        _process_transcript_text_backlog(app)
+        _deliver_transcript_items(app, items)
 
     if items and getattr(app, "schedule_save_meeting", None) is not None:
         app.schedule_save_meeting()
@@ -519,7 +409,6 @@ def _finish_stop(app, all_text_in):
     if not all_text_in:
         diag("stop_text_incomplete")
         _discard_pending_chunks(app.chunk_queue)
-    flush_transcript_typewriter_immediate(app)
     commit = getattr(app, "commit_shown_meeting", None)
     if callable(commit):
         try:
@@ -631,17 +520,6 @@ def _level_monitor_worker(device_index, level_queue, stop_event):
         pass
 
 
-def _is_transcription_model_installed(app):
-    """Return True if the supported transcription model is installed (in cache)."""
-    models, err = list_installed_transcription_models()
-    if err or not models:
-        return False
-    repo_ids = [m["repo_id"] for m in models]
-    return STANDARD_TRANSCRIPTION_MODEL in repo_ids
-
-
-
-
 def _refresh_recording_status(app):
     """Keep the non-incognito status line on the meeting Start bound to."""
     if not getattr(app, "running", False) or getattr(app, "_loading_meeting", False):
@@ -678,29 +556,9 @@ def _safe_apply_discreet_chrome(app):
             pass
 
 
-def update_model_status(app, models_err=None):
-    """Update status bar, Start button, and model status label. Installed = ready (model loads in transcription subprocess when you press Start).
-    When models_err is (models, err) from a background check, use it to avoid calling list_installed_transcription_models() on the main thread."""
-    if models_err is not None:
-        models, _err = models_err
-        installed = bool(models) and STANDARD_TRANSCRIPTION_MODEL in [m["repo_id"] for m in models]
-    else:
-        installed = _is_transcription_model_installed(app)
-    # Don't pre-load the model in the main process (avoids GIL freeze). Transcription subprocess loads it when you press Start.
-    ready = installed
-
-    if getattr(app, "model_status_var", None) is not None:
-        if not installed:
-            app.model_status_var.set("Transcription model: Not installed — open the Model tab and click \"Download & install\" before recording.")
-            if getattr(app, "model_status_label", None) is not None:
-                try:
-                    app.model_status_label.configure(text_color=getattr(app, "model_status_warning_color", "#f7768e"))
-                except Exception:
-                    pass
-        else:
-            app.model_status_var.set("Transcription model: Ready — you can start recording.")
-            if getattr(app, "model_status_label", None) is not None:
-                app.model_status_label.configure(text_color="gray")
+def update_model_status(app):
+    """Update status bar and Start button."""
+    installed = is_model_installed()
     if getattr(app, "status_var", None) is not None:
         if not installed:
             app.status_var.set("Install the transcription model first (Model tab → Download & install)")
@@ -714,7 +572,7 @@ def update_model_status(app, models_err=None):
                 )
             )
     if getattr(app, "start_btn", None) is not None:
-        app.start_btn.configure(state="normal" if ready else "disabled")
+        app.start_btn.configure(state="normal" if installed else "disabled")
     if not getattr(app, "running", False):
         _safe_apply_discreet_chrome(app)
 
@@ -729,7 +587,6 @@ def start_stop(app):
         app._stop_captured = False
         app._stop_deadline = time.monotonic() + STOP_DRAIN_SEC
         summary_meeting_id = getattr(app, "recording_meeting_id", None) or getattr(app, "current_meeting_id", None)
-        flush_transcript_typewriter_immediate(app)
         commit = getattr(app, "commit_shown_meeting", None)
         if callable(commit):
             try:
@@ -751,9 +608,6 @@ def start_stop(app):
         app.start_btn.configure(state="disabled")
         if getattr(app, "stop_btn", None) is not None:
             app.stop_btn.configure(state="disabled")
-        _clear = getattr(app, "_clear_transcript_pulse", None)
-        if _clear is not None:
-            _clear(app)
         app.status_var.set("Stopping...")
         _safe_apply_discreet_chrome(app)
 
@@ -810,7 +664,7 @@ def start_stop(app):
         app._transcript_tail = log_content[-1] if log_content else ""
     except Exception:
         app._transcript_tail = ""
-    if not _is_transcription_model_installed(app):
+    if not is_model_installed():
         messagebox.showinfo(
             "Transcription model required",
             "Before your first recording, you need to install the transcription model.\n\n"
@@ -850,17 +704,6 @@ def start_stop(app):
         app._capturing_status_loud = "Recording loopback & transcribing…"
     elif mode == AUDIO_MODE_MEETING:
         try:
-            use_silence = _dev_cfg.CHUNKING_MODE == "vad"
-            if use_silence:
-                # VAD path: CHUNK_DURATION_SEC is irrelevant; use VAD-specific params.
-                chunk_sec   = None
-                min_sec     = max(0.5, _dev_cfg.VAD_MIN_CHUNK_SEC)
-                max_sec     = max(min_sec, _dev_cfg.VAD_MAX_CHUNK_SEC)
-                silence_sec = max(0.1, _dev_cfg.VAD_SILENCE_SEC)
-            else:
-                # Fixed path: only CHUNK_DURATION_SEC matters; VAD params are irrelevant.
-                chunk_sec   = max(3.0, min(30.0, _dev_cfg.CHUNK_DURATION_SEC))
-                min_sec = max_sec = silence_sec = None
             app.mixer = AudioMixer(
                 sample_rate=CAPTURE_SAMPLE_RATE_MEETING,
                 frames_per_read=FRAMES_PER_READ_MEETING,
@@ -874,21 +717,12 @@ def start_stop(app):
                     pass
             app.mixer.set_level_callback(_push_level)
             app.mixer.start(loopback_device_index=loopback_idx, mic_device_index=mic_idx)
-            _recorder_kwargs = dict(
+            app.recorder = ChunkRecorder(
                 sample_rate=app.mixer.sample_rate,
+                splitter=pause_splitter(),
                 asr_sample_rate=SAMPLE_RATE,
                 on_chunk_ready=lambda wav_path, rms: meeting_chunk_ready(app, wav_path, rms),
-                use_silence_chunking=use_silence,
             )
-            if use_silence:
-                _recorder_kwargs.update(
-                    min_chunk_sec=float(min_sec),
-                    max_chunk_sec=float(max_sec),
-                    silence_duration_sec=float(silence_sec),
-                )
-            else:
-                _recorder_kwargs["chunk_duration_sec"] = float(chunk_sec)
-            app.recorder = ChunkRecorder(**_recorder_kwargs)
             app.mixer.set_stereo_callback(app.recorder.push_stereo)
             app.capture_thread = None
             app.capture_threads = []
@@ -944,9 +778,6 @@ def start_stop(app):
     if getattr(app, "apply_discreet_chrome", None) is not None:
         _safe_apply_discreet_chrome(app)
     else:
-        _start = getattr(app, "_start_transcript_pulse", None)
-        if _start is not None:
-            _start(app)
         loud = getattr(app, "_capturing_status_loud", "Recording & transcribing…")
         if getattr(app, "status_var", None) is not None:
             app.status_var.set(
@@ -962,7 +793,7 @@ def start_stop(app):
     poll_text_queue(app, app._poll_generation)
 
 
-def _open_edit_prompt_dialog(parent, prompt_id, on_saved, ui_pad, ui_radius, font_family, font_sizes, colors):
+def _open_edit_prompt_dialog(parent, prompt_id, on_saved):
     """Open dialog to add or edit a prompt template (name + prompt text with {{transcript}})."""
     prompt = get_prompt_by_id(prompt_id) if prompt_id else None
     is_new = prompt is None
@@ -978,15 +809,15 @@ def _open_edit_prompt_dialog(parent, prompt_id, on_saved, ui_pad, ui_radius, fon
             pass
     win.after(100, _set_grab)
 
-    ctk.CTkLabel(win, text="Name", font=ctk.CTkFont(family=font_family, size=font_sizes.small)).pack(anchor="w", padx=ui_pad, pady=(ui_pad, 2))
+    ctk.CTkLabel(win, text="Name").pack(anchor="w", padx=UI_PAD, pady=(UI_PAD, 2))
     name_var = ctk.StringVar(value=prompt.get("name", "") if prompt else "")
-    name_entry = ctk.CTkEntry(win, width=400, height=32, font=ctk.CTkFont(family=font_family, size=font_sizes.body))
-    name_entry.pack(anchor="w", padx=ui_pad, pady=(0, ui_pad))
+    name_entry = ctk.CTkEntry(win, width=400, height=32, font=ctk.CTkFont(size=14))
+    name_entry.pack(anchor="w", padx=UI_PAD, pady=(0, UI_PAD))
     name_entry.insert(0, name_var.get())
 
-    ctk.CTkLabel(win, text=f"Prompt: use {TRANSCRIPT_PLACEHOLDER} for the transcript, {MANUAL_NOTES_PLACEHOLDER} for manual notes from the Transcript tab.", font=ctk.CTkFont(family=font_family, size=font_sizes.small), wraplength=400, anchor="center").pack(anchor="center", padx=ui_pad, pady=(ui_pad, 2))
-    prompt_text = ctk.CTkTextbox(win, width=500, height=320, font=ctk.CTkFont(family=font_family, size=font_sizes.small))
-    prompt_text.pack(anchor="w", padx=ui_pad, pady=(0, ui_pad))
+    ctk.CTkLabel(win, text=f"Prompt: use {TRANSCRIPT_PLACEHOLDER} for the transcript, {MANUAL_NOTES_PLACEHOLDER} for manual notes from the Transcript tab.", wraplength=400, anchor="center").pack(anchor="center", padx=UI_PAD, pady=(UI_PAD, 2))
+    prompt_text = ctk.CTkTextbox(win, width=500, height=320)
+    prompt_text.pack(anchor="w", padx=UI_PAD, pady=(0, UI_PAD))
     if prompt:
         prompt_text.insert("1.0", prompt.get("prompt", ""))
 
@@ -1010,18 +841,9 @@ def _open_edit_prompt_dialog(parent, prompt_id, on_saved, ui_pad, ui_radius, fon
         win.destroy()
 
     btn_frame = ctk.CTkFrame(win, fg_color="transparent")
-    btn_frame.pack(fill="x", padx=ui_pad, pady=ui_pad)
-    ctk.CTkButton(btn_frame, text="Save", font=ctk.CTkFont(family=font_family, size=font_sizes.small), width=80, height=32, corner_radius=ui_radius, fg_color=colors["primary_fg"], hover_color=colors["primary_hover"], command=save).pack(side="left", padx=(0, ui_pad))
-    ctk.CTkButton(btn_frame, text="Cancel", font=ctk.CTkFont(family=font_family, size=font_sizes.small), width=80, height=32, corner_radius=ui_radius, fg_color=colors["secondary_fg"], hover_color=colors["secondary_hover"], command=win.destroy).pack(side="left")
-
-
-def _get_dpi_scale():
-    """Return normalized auto scale.
-
-    Keep auto mode fixed to 100% so fresh installs look consistent across
-    machines. Users can still pick a custom scale in Settings.
-    """
-    return 1.0
+    btn_frame.pack(fill="x", padx=UI_PAD, pady=UI_PAD)
+    ctk.CTkButton(btn_frame, text="Save", width=80, height=32, command=save).pack(side="left", padx=(0, UI_PAD))
+    secondary_button(btn_frame, text="Cancel", width=80, height=32, command=win.destroy).pack(side="left")
 
 
 def main(splash_window=None):
@@ -1044,17 +866,10 @@ def main(splash_window=None):
         ctk.set_default_color_theme(str(theme_path))
     else:
         ctk.set_default_color_theme("dark-blue")
-    # Use saved UI scale if set; otherwise auto-detect from DPI (can be large on high-DPI/multi-monitor)
-    _initial_settings = load_settings()
-    _saved_scale = _initial_settings.get("ui_scale")
-    if _saved_scale is not None and isinstance(_saved_scale, (int, float)):
-        scale = max(0.5, min(2.0, float(_saved_scale)))
-    else:
-        scale = _get_dpi_scale()
+    settings = load_settings()
+    scale = settings.get("ui_scale") or 1.0  # on top of the display scaling CustomTkinter applies itself
     ctk.set_widget_scaling(scale)
     ctk.set_window_scaling(scale)
-    _fs = lambda base: max(12, min(22, round(base * scale)))
-    F = type("F", (), {"title": _fs(18), "header": _fs(16), "body": _fs(14), "small": _fs(13), "tiny": _fs(12)})()
 
     def _format_iso_date(iso_str):
         """Format ISO date/timestamp for display (e.g. 'Feb 9, 2025')."""
@@ -1094,170 +909,29 @@ def main(splash_window=None):
                 pass
         return date.today().isoformat()
 
-    UI_RADIUS = 10
-    UI_PAD = 12
-    UI_PAD_LG = 16
-    COLORS = {
-        "sidebar": ("gray88", "gray18"),
-        "card": ("gray92", "gray18"),
-        "header": ("gray92", "gray18"),
-        "primary_fg": ("#3B76FB", "#3B76FB"),
-        "primary_hover": ("#2d65e8", "#2d65e8"),
-        "danger_fg": ("#c62828", "#b71c1c"),
-        "danger_hover": ("#d32f2f", "#c62828"),
-        "secondary_fg": ("gray70", "gray35"),
-        "secondary_hover": ("gray60", "gray45"),
-        "textbox_bg": ("gray97", "gray14"),
-        "error_text": ("red", "#f7768e"),
-        "prompt_item_bg": ("gray90", "gray22"),
-    }
-    # Subtle pulsing outline for recording (red) / generating (blue) states (smooth color transition)
-    PULSE_BORDER_RED_DIM = "#b44"
-    PULSE_BORDER_RED_BRIGHT = "#e88"
-    PULSE_BORDER_BLUE_DIM = "#48a"
-    PULSE_BORDER_BLUE_BRIGHT = "#8cf"
-    PULSE_BORDER_WIDTH = 2
-    PULSE_TICK_MS = 40
-    PULSE_CYCLE_SEC = 1.8
-
-    def _hex_to_rgb(hex_str):
-        h = hex_str.lstrip("#")
-        if len(h) == 3:
-            h = "".join(c * 2 for c in h)
-        return tuple(int(h[i : i + 2], 16) for i in (0, 2, 4))
-
-    def _rgb_to_hex(r, g, b):
-        return "#{:02x}{:02x}{:02x}".format(int(r), int(g), int(b))
-
-    _pulse_rgb_red_dim = _hex_to_rgb(PULSE_BORDER_RED_DIM)
-    _pulse_rgb_red_bright = _hex_to_rgb(PULSE_BORDER_RED_BRIGHT)
-    _pulse_rgb_blue_dim = _hex_to_rgb(PULSE_BORDER_BLUE_DIM)
-    _pulse_rgb_blue_bright = _hex_to_rgb(PULSE_BORDER_BLUE_BRIGHT)
-
-    def _pulse_color(phase_rad, dim_rgb, bright_rgb):
-        """Phase in radians; 0.5 + 0.5*sin(phase) gives smooth 0..1 blend."""
-        blend = 0.5 + 0.5 * math.sin(phase_rad)
-        r = dim_rgb[0] + (bright_rgb[0] - dim_rgb[0]) * blend
-        g = dim_rgb[1] + (bright_rgb[1] - dim_rgb[1]) * blend
-        b = dim_rgb[2] + (bright_rgb[2] - dim_rgb[2]) * blend
-        return _rgb_to_hex(r, g, b)
-
-    def _clear_transcript_pulse(app):
-        if getattr(app, "_transcript_pulse_id", None) is not None:
-            try:
-                app.root.after_cancel(app._transcript_pulse_id)
-            except Exception:
-                pass
-            app._transcript_pulse_id = None
-        if getattr(app, "log", None) is not None:
-            try:
-                app.log.configure(border_width=0)
-            except Exception:
-                pass
-
-    def _paint_transcript_pulse(app, phase):
-        """Draw the red border only when the box on screen is the recording meeting."""
-        show = pulse_on_shown_transcript(
+    def _update_transcript_border():
+        """Red border only when the box on screen is the meeting being recorded."""
+        if getattr(app, "log", None) is None:
+            return
+        show = show_recording_border(
             running=bool(getattr(app, "running", False)),
             discreet=is_discreet(getattr(app, "settings", None)),
             recording_meeting_id=getattr(app, "recording_meeting_id", None),
             shown_meeting_id=getattr(app, "current_meeting_id", None),
         )
-        if show:
-            app.log.configure(
-                border_width=PULSE_BORDER_WIDTH,
-                border_color=_pulse_color(phase, _pulse_rgb_red_dim, _pulse_rgb_red_bright),
-            )
-        else:
-            app.log.configure(border_width=0)
+        app.log.configure(border_width=2 if show else 0, border_color=RECORDING_BORDER)
 
-    def _tick_transcript_pulse(app):
-        app._transcript_pulse_id = None
-        if not getattr(app, "running", False) or not pulse_allowed(getattr(app, "settings", None)):
-            _clear_transcript_pulse(app)
-            return
-        phase = getattr(app, "_transcript_pulse_phase", 0.0)
-        on_recording = pulse_on_shown_transcript(
-            running=True,
-            discreet=False,
-            recording_meeting_id=getattr(app, "recording_meeting_id", None),
-            shown_meeting_id=getattr(app, "current_meeting_id", None),
-        )
-        if not on_recording:
-            try:
-                app.log.configure(border_width=0)
-            except Exception:
-                pass
-            return
-        try:
-            _paint_transcript_pulse(app, phase)
-        except Exception:
-            pass
-        app._transcript_pulse_phase = phase + (2 * math.pi * PULSE_TICK_MS / 1000.0 / PULSE_CYCLE_SEC)
-        app._transcript_pulse_id = app.root.after(PULSE_TICK_MS, lambda: _tick_transcript_pulse(app))
-
-    def _start_transcript_pulse(app):
-        if not pulse_allowed(getattr(app, "settings", None)):
-            _clear_transcript_pulse(app)
-            return
-        # Cancel any in-flight timer so start + apply_discreet_chrome cannot double-schedule.
-        if getattr(app, "_transcript_pulse_id", None) is not None:
-            try:
-                app.root.after_cancel(app._transcript_pulse_id)
-            except Exception:
-                pass
-            app._transcript_pulse_id = None
-        app._transcript_pulse_phase = 0.0
-        _tick_transcript_pulse(app)
-
-    def _clear_summary_pulse(app):
-        if getattr(app, "_summary_pulse_id", None) is not None:
-            try:
-                app.root.after_cancel(app._summary_pulse_id)
-            except Exception:
-                pass
-            app._summary_pulse_id = None
-        if getattr(app, "summary_text", None) is not None:
-            try:
-                app.summary_text.configure(border_width=0)
-            except Exception:
-                pass
-
-    def _tick_summary_pulse(app):
-        app._summary_pulse_id = None
-        if not getattr(app, "_summary_generating", False):
-            _clear_summary_pulse(app)
-            return
-        # Only show blue outline for the meeting that triggered the request (not the one currently selected if user switched)
-        if app.current_meeting_id != getattr(app, "_summary_for_meeting_id", None):
-            try:
-                app.summary_text.configure(border_width=0)
-            except Exception:
-                pass
-        else:
-            phase = getattr(app, "_summary_pulse_phase", 0.0)
-            try:
-                app.summary_text.configure(border_width=PULSE_BORDER_WIDTH, border_color=_pulse_color(phase, _pulse_rgb_blue_dim, _pulse_rgb_blue_bright))
-            except Exception:
-                pass
-            app._summary_pulse_phase = phase + (2 * math.pi * PULSE_TICK_MS / 1000.0 / PULSE_CYCLE_SEC)
-        app._summary_pulse_id = app.root.after(PULSE_TICK_MS, lambda: _tick_summary_pulse(app))
-
-    def _start_summary_pulse(app):
-        app._summary_pulse_phase = 0.0
-        _tick_summary_pulse(app)
-
-    if sys.platform == "win32":
-        UI_FONT_FAMILY = "Segoe UI"
-        MONO_FONT_FAMILY = "Consolas"
-    elif sys.platform == "darwin":
-        UI_FONT_FAMILY = "SF Pro Display"
-        MONO_FONT_FAMILY = "SF Mono"
-    else:
-        UI_FONT_FAMILY = "Ubuntu"
-        MONO_FONT_FAMILY = "Ubuntu Mono"
+    def _update_summary_border():
+        """Blue border only on the meeting whose summary is being generated."""
+        generating_id = getattr(app, "_summary_for_meeting_id", None)
+        show = generating_id is not None and generating_id == app.current_meeting_id
+        app.summary_text.configure(border_width=2 if show else 0, border_color=GENERATING_BORDER)
 
     root = ctk.CTk()
+    # Everything else uses the theme's font (13 px)
+    header_font = ctk.CTkFont(size=16, weight="bold")
+    tiny_font = ctk.CTkFont(size=12)
+    mono_font = ctk.CTkFont(family={"win32": "Consolas", "darwin": "SF Mono"}.get(sys.platform, "Ubuntu Mono"), size=14)
     root.title(f"Rapid Scribe v{app_version}")
     if sys.platform == "win32":
         _icon = _base / "icon.ico"
@@ -1275,8 +949,8 @@ def main(splash_window=None):
                 root.iconphoto(True, root._app_icon_photo)
             except Exception:
                 pass
-    root.geometry("960x480")
-    root.minsize(720, 380)
+    root.geometry("1280x720")
+    root.minsize(900, 560)
 
     app = type("App", (), {})()
     app.root = root
@@ -1294,25 +968,17 @@ def main(splash_window=None):
     # Slight buffering avoids immediate chunk drops during transient CPU spikes.
     app.chunk_queue = multiprocessing.Queue(maxsize=3)
     app.text_queue = multiprocessing.Queue()
-    app._transcript_text_backlog = []
-    app._transcript_typewriter_after_id = None
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
     app.level_queue = queue.Queue(maxsize=32)
     app.capture_thread = None
     app.transcription_process = None
     app.capture_threads = []
-    app.settings = _initial_settings  # already loaded above for scale detection — avoid reading disk twice
-    # Kick off the HF model cache scan subprocess immediately so it runs in parallel with widget
-    # construction below. The result is polled after _poll_startup_queue is defined (~line 964).
-    app._startup_queue = multiprocessing.Queue()
-    app._startup_process = multiprocessing.Process(
-        target=run_startup_check_worker,
-        args=(app._startup_queue,),
-        daemon=True,
-    )
-    app._startup_process.start()
+    app.settings = settings
+    # Load the model in its subprocess now, while the window is built, so it is ready before the
+    # first Record. It stops on transcription_stop_event (not stop_event), so it survives recordings.
+    if is_model_installed():
+        app.transcription_process = start_transcription_subprocess(
+            app.chunk_queue, app.text_queue, app.transcription_stop_event, STANDARD_TRANSCRIPTION_MODEL
+        )
     # Start device enumeration thread early too — runs in parallel with widget construction so
     # the Settings dropdowns are populated (or nearly so) by the time the user can see them.
     app._devices_result = None
@@ -1322,16 +988,6 @@ def main(splash_window=None):
         try:
             input_devices, _ = list_audio_devices()
             loopback_devices, lb_err = list_loopback_devices()
-            dev_idx, dev_err = get_default_monitor_device()
-            mode = app.settings.get("audio_mode") or AUDIO_MODE_DEFAULT
-            mode_label = {"default": "Default input", "loopback": "Loopback", "meeting": "Meeting (mic + loopback)", "meeting_ffmpeg": "Meeting (mic + loopback)"}.get(mode, "Default input")
-            if dev_err:
-                dev_info = f"Capture: {mode_label} — {dev_err}"
-            elif dev_idx is not None and input_devices:
-                name = next((d["name"] for d in input_devices if d["index"] == dev_idx), f"Device {dev_idx}")
-                dev_info = f"Capture: {mode_label} · Input: {name}"
-            else:
-                dev_info = f"Capture: {mode_label}"
             input_options = ["System Default"] + [f"{d['index']}: {d['name']}" for d in input_devices if d.get("max_input_channels", 0) > 0]
             loopback_options = ["System Default"] + [f"{d['index']}: {d['name']}" for d in loopback_devices]
             if lb_err:
@@ -1353,7 +1009,6 @@ def main(splash_window=None):
             app._devices_result = {
                 "input_options": input_options,
                 "loopback_options": loopback_options,
-                "dev_info": dev_info,
                 "meeting_mic_value": meeting_mic_value,
                 "loopback_value": loopback_value,
             }
@@ -1361,7 +1016,6 @@ def main(splash_window=None):
             app._devices_result = {
                 "input_options": ["System Default"],
                 "loopback_options": ["System Default"],
-                "dev_info": "Capture: — (device list failed)",
                 "meeting_mic_value": "System Default",
                 "loopback_value": "System Default",
             }
@@ -1395,85 +1049,45 @@ def main(splash_window=None):
     app.current_meeting_id = app.meetings[0]["id"] if app.meetings else None
     app._save_meeting_after_id = None
 
-    # Attach pulse helpers to app so module-level start_stop() can call them
-    app._start_transcript_pulse = _start_transcript_pulse
-    app._clear_transcript_pulse = _clear_transcript_pulse
-    app._start_summary_pulse = _start_summary_pulse
-    app._clear_summary_pulse = _clear_summary_pulse
-
     content_frame = ctk.CTkFrame(root, fg_color="transparent")
     content_frame.pack(fill="both", expand=True, padx=UI_PAD, pady=UI_PAD)
     content_frame.grid_rowconfigure(0, weight=1)
     content_frame.grid_columnconfigure(0, weight=0)
     content_frame.grid_columnconfigure(1, weight=1)
 
-    SIDEBAR_WIDTH = 220
+    SIDEBAR_WIDTH = 260
     SIDEBAR_COLLAPSED_WIDTH = 40
     app.sidebar_collapsed = False
     app.refresh_sidebar_meetings_list = lambda: None  # set after transcript tab
 
-    sidebar_frame = ctk.CTkFrame(content_frame, width=SIDEBAR_WIDTH, fg_color=COLORS["sidebar"], corner_radius=UI_RADIUS)
+    sidebar_frame = ctk.CTkFrame(content_frame, width=SIDEBAR_WIDTH, fg_color=COLORS["sidebar"])
     sidebar_frame.grid(row=0, column=0, sticky="nswe", padx=(0, UI_PAD))
-    sidebar_frame.grid_propagate(False)
+    sidebar_frame.pack_propagate(False)
     sidebar_header = ctk.CTkFrame(sidebar_frame, fg_color="transparent")
     sidebar_header.pack(fill="x", padx=UI_PAD, pady=(UI_PAD, 4))
-    ctk.CTkLabel(sidebar_header, text="Meetings", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left")
+    ctk.CTkLabel(sidebar_header, text="Meetings", font=header_font).pack(side="left")
     def _toggle_sidebar():
         app.sidebar_collapsed = not app.sidebar_collapsed
         if app.sidebar_collapsed:
             sidebar_frame.configure(width=SIDEBAR_COLLAPSED_WIDTH)
             sidebar_header.pack_forget()
-            app.sidebar_scroll_container.pack_forget()
+            app.meetings_scroll.pack_forget()
             app.new_meeting_btn.pack_forget()
             sidebar_expand_btn.pack(fill="x", padx=4, pady=UI_PAD)
         else:
             sidebar_expand_btn.pack_forget()
             sidebar_frame.configure(width=SIDEBAR_WIDTH)
             sidebar_header.pack(fill="x", padx=UI_PAD, pady=(UI_PAD, 4))
-            app.sidebar_scroll_container.pack(fill="both", expand=True, padx=UI_PAD, pady=(0, UI_PAD))
+            app.meetings_scroll.pack(fill="both", expand=True, padx=(UI_PAD, 4), pady=(0, UI_PAD))
             app.new_meeting_btn.pack(fill="x", padx=UI_PAD, pady=(0, UI_PAD))
             app.refresh_sidebar_meetings_list()
-    sidebar_collapse_btn = ctk.CTkButton(sidebar_header, text="\u00AB", width=28, height=28, font=ctk.CTkFont(size=F.small), corner_radius=6, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_toggle_sidebar)
+    sidebar_collapse_btn = secondary_button(sidebar_header, text="\u00AB", width=28, height=28, corner_radius=6, command=_toggle_sidebar)
     sidebar_collapse_btn.pack(side="right")
-    # Scrollable list with scrollbar only when content overflows
-    app.sidebar_scroll_container = ctk.CTkFrame(sidebar_frame, fg_color="transparent")
-    app.sidebar_scroll_container.pack(fill="both", expand=True, padx=UI_PAD, pady=(0, UI_PAD))
-    _sidebar_bg = COLORS["sidebar"][1] if ctk.get_appearance_mode() == "Dark" else COLORS["sidebar"][0]
-    app._sidebar_canvas = Canvas(app.sidebar_scroll_container, bg=_sidebar_bg, highlightthickness=0)
-    app._sidebar_scrollbar = Scrollbar(app.sidebar_scroll_container)
-    app._sidebar_canvas.pack(side="left", fill="both", expand=True)
-    app.meetings_scroll = ctk.CTkFrame(app._sidebar_canvas, fg_color="transparent")
-    app._sidebar_canvas_window = app._sidebar_canvas.create_window(0, 0, window=app.meetings_scroll, anchor="nw")
-    app._sidebar_canvas.configure(yscrollcommand=app._sidebar_scrollbar.set)
-    app._sidebar_scrollbar.configure(command=app._sidebar_canvas.yview)
-
-    def _on_sidebar_frame_configure(event, inner=app.meetings_scroll):
-        app._sidebar_canvas.itemconfig(app._sidebar_canvas_window, width=event.width)
-        inner.update_idletasks()
-        app._sidebar_canvas.configure(scrollregion=app._sidebar_canvas.bbox("all"))
-        _update_sidebar_scrollbar_visibility()
-
-    def _update_sidebar_scrollbar_visibility():
-        app.meetings_scroll.update_idletasks()
-        app._sidebar_canvas.update_idletasks()
-        req_h = app.meetings_scroll.winfo_reqheight()
-        vis_h = app._sidebar_canvas.winfo_height()
-        if req_h > vis_h and vis_h > 0:
-            app._sidebar_scrollbar.pack(side="right", fill="y")
-        else:
-            app._sidebar_scrollbar.pack_forget()
-
-    app._sidebar_canvas.bind("<Configure>", _on_sidebar_frame_configure)
-
-    def _on_sidebar_inner_configure(event, c=app._sidebar_canvas):
-        c.configure(scrollregion=c.bbox("all"))
-        root.after_idle(_update_sidebar_scrollbar_visibility)
-
-    app.meetings_scroll.bind("<Configure>", _on_sidebar_inner_configure)
-    app._update_sidebar_scrollbar_visibility = _update_sidebar_scrollbar_visibility
-    app.new_meeting_btn = ctk.CTkButton(sidebar_frame, text="New Meeting", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), height=32, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"])
+    app.meetings_scroll = ctk.CTkScrollableFrame(sidebar_frame, fg_color="transparent", corner_radius=0)
+    app.meetings_scroll.pack(fill="both", expand=True, padx=(UI_PAD, 4), pady=(0, UI_PAD))
+    app.new_meeting_btn = ctk.CTkButton(sidebar_frame, text="New Meeting", height=32)
     app.new_meeting_btn.pack(fill="x", padx=UI_PAD, pady=(0, UI_PAD))
-    sidebar_expand_btn = ctk.CTkButton(sidebar_frame, text="\u00BB", width=32, height=32, font=ctk.CTkFont(size=F.small), corner_radius=6, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_toggle_sidebar)
+    sidebar_expand_btn = secondary_button(sidebar_frame, text="\u00BB", width=32, height=32, corner_radius=6, command=_toggle_sidebar)
 
     main_content = ctk.CTkFrame(content_frame, fg_color="transparent")
     main_content.grid(row=0, column=1, sticky="nswe")
@@ -1504,35 +1118,29 @@ def main(splash_window=None):
         _disp_sw = max(1, int(_sw * _s_scale))
         _disp_sh = max(1, int(_sh * _s_scale))
         _header_height = max(52, 2 * UI_PAD + max(_disp_rh, _disp_sh) + 12)
-    header = ctk.CTkFrame(main_content, fg_color=COLORS["header"], corner_radius=UI_RADIUS, height=_header_height)
+    header = ctk.CTkFrame(main_content, fg_color=COLORS["header"], height=_header_height)
     header.pack(fill="x", pady=(0, UI_PAD))
     header.pack_propagate(False)
     app._header_frame = header
-    app.capture_notice_frame = ctk.CTkFrame(main_content, corner_radius=UI_RADIUS, fg_color=CAPTURE_NOTICE_COLORS[NOTICE_WARN]["bg"])
+    app.capture_notice_frame = ctk.CTkFrame(main_content, fg_color=CAPTURE_NOTICE_COLORS[NOTICE_WARN]["bg"])
     app.capture_notice_label = ctk.CTkLabel(
         app.capture_notice_frame,
         text="",
         anchor="w",
         justify="left",
         wraplength=620,
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
     )
     app.capture_notice_label.pack(side="left", fill="x", expand=True, padx=UI_PAD, pady=8)
-    ctk.CTkButton(
+    secondary_button(
         app.capture_notice_frame,
         text="Reconnect audio",
         width=130,
         height=28,
-        corner_radius=UI_RADIUS,
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
-        fg_color=COLORS["secondary_fg"],
-        hover_color=COLORS["secondary_hover"],
         command=lambda: reconnect_audio(app),
     ).pack(side="right", padx=UI_PAD, pady=8)
     app._capture_notice = None
     app.status_var = ctk.StringVar(value="Checking…")
-    ctk.CTkLabel(header, textvariable=app.status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left", padx=UI_PAD_LG, pady=UI_PAD)
-    app.model_status_var = ctk.StringVar(value="Transcription model: Checking…")
+    ctk.CTkLabel(header, textvariable=app.status_var, font=header_font).pack(side="left", padx=UI_PAD_LG, pady=UI_PAD)
     # Live input volume indicator (small bar, right of status). Hidden in incognito.
     vol_frame = ctk.CTkFrame(header, fg_color="transparent")
     vol_frame.pack(side="right", padx=(0, UI_PAD), pady=UI_PAD)
@@ -1578,9 +1186,9 @@ def main(splash_window=None):
             app.start_btn = None
             app._uses_icon_capture_btn = False
     if app.start_btn is None:
-        app.start_btn = ctk.CTkButton(btn_frame, text="Start", command=lambda: start_stop(app), font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold"), width=100, height=36, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], state="disabled")
+        app.start_btn = ctk.CTkButton(btn_frame, text="Start", command=lambda: start_stop(app), font=header_font, width=100, height=36, state="disabled")
         app.start_btn.pack(side="left", padx=(0, UI_PAD))
-        app.stop_btn = ctk.CTkButton(btn_frame, text="Stop", command=lambda: start_stop(app), state="disabled", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold"), width=100, height=36, corner_radius=UI_RADIUS, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"])
+        app.stop_btn = ctk.CTkButton(btn_frame, text="Stop", command=lambda: start_stop(app), state="disabled", font=header_font, width=100, height=36, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"])
         app.stop_btn.pack(side="left")
 
     def _set_volume_meter_visible(show):
@@ -1602,20 +1210,12 @@ def main(splash_window=None):
                 pass
 
     def apply_discreet_chrome():
-        """Refresh pulse, volume meter, start/stop presentation, and capturing status from discreet_mode."""
+        """Refresh recording border, volume meter, start/stop presentation, and capturing status from discreet_mode."""
         discreet = is_discreet(getattr(app, "settings", None))
         running = bool(getattr(app, "running", False))
         _set_volume_meter_visible(volume_meter_visible(getattr(app, "settings", None)))
         show_capture_notice(app, getattr(app, "_capture_notice", None) if running else None, force=True)
-        if discreet or not running:
-            _clear_transcript_pulse(app)
-        elif getattr(app, "_transcript_pulse_id", None) is None:
-            _start_transcript_pulse(app)
-        else:
-            try:
-                _paint_transcript_pulse(app, getattr(app, "_transcript_pulse_phase", 0.0))
-            except Exception:
-                pass
+        _update_transcript_border()
         # Single icon button: Incognito uses plain Start/Stop text (no mic/record glyph).
         if getattr(app, "_uses_icon_capture_btn", False) and getattr(app, "start_btn", None) is not None and getattr(app, "stop_btn", None) is None:
             try:
@@ -1625,10 +1225,9 @@ def main(splash_window=None):
                         text="Stop" if running else "Start",
                         width=100,
                         height=36,
-                        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold"),
+                        font=header_font,
                         fg_color=COLORS["primary_fg"],
                         hover_color=COLORS["primary_hover"],
-                        corner_radius=UI_RADIUS,
                     )
                 else:
                     iw, ih = getattr(app, "_icon_btn_size", (36, 36))
@@ -1680,7 +1279,7 @@ def main(splash_window=None):
     app.apply_discreet_chrome = apply_discreet_chrome
     apply_discreet_chrome()
 
-    tabview = ctk.CTkTabview(main_content, fg_color=COLORS["card"], corner_radius=UI_RADIUS)
+    tabview = ctk.CTkTabview(main_content, fg_color=COLORS["card"])
     tabview.pack(fill="both", expand=True, pady=(0, UI_PAD))
     tab_transcript = tabview.add("Transcript")
     tab_prompts = tabview.add("AI Prompts")
@@ -1692,19 +1291,14 @@ def main(splash_window=None):
     models_card.pack(fill="both", expand=True)
 
     # Install block (shown when model is not installed)
-    install_card = ctk.CTkFrame(models_card, fg_color=COLORS["card"], corner_radius=UI_RADIUS, border_width=1)
-    install_card.pack(fill="x", padx=UI_PAD_LG, pady=(UI_PAD, UI_PAD_LG))
-    ctk.CTkLabel(install_card, text="Install the transcription model (required before first recording)", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", padx=UI_PAD_LG, pady=(UI_PAD, 4))
-    ctk.CTkLabel(install_card, text="Recording and live transcription require a speech-to-text model. Download the model below once; after that you can start recording. Size: ~650 MB. Est. download time: 5-20 seconds.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=1000, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, 4))
-    ctk.CTkLabel(install_card, text=f"Model: {STANDARD_TRANSCRIPTION_MODEL}", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=600, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, UI_PAD))
+    install_card = ctk.CTkFrame(models_card, fg_color=COLORS["card"], border_width=1)
+    ctk.CTkLabel(install_card, text="Install the transcription model (required before first recording)", font=header_font).pack(anchor="w", padx=UI_PAD_LG, pady=(UI_PAD, 4))
+    ctk.CTkLabel(install_card, text="Recording and live transcription require a speech-to-text model. Download the model below once; after that you can start recording. Size: ~650 MB. Est. download time: 5-20 seconds.", text_color="gray", wraplength=1000, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, 4))
+    ctk.CTkLabel(install_card, text=f"Model: {STANDARD_TRANSCRIPTION_MODEL}", font=tiny_font, text_color="gray", wraplength=600, anchor="w", justify="left").pack(anchor="w", padx=UI_PAD_LG, pady=(0, UI_PAD))
     install_row = ctk.CTkFrame(install_card, fg_color="transparent")
     install_row.pack(fill="x", padx=UI_PAD_LG, pady=(0, UI_PAD))
     def _do_install_standard_model():
         app.install_model_btn.configure(state="disabled")
-        if getattr(app, "model_status_var", None) is not None:
-            app.model_status_var.set("Transcription model: Downloading… (one-time setup)")
-        if getattr(app, "model_status_label", None) is not None:
-            app.model_status_label.configure(text_color="gray")
         result_holder = []
 
         def worker():
@@ -1718,8 +1312,6 @@ def main(splash_window=None):
             ok, err = result_holder[0]
             app.install_model_btn.configure(state="normal")
             if ok:
-                app.settings["transcription_model"] = STANDARD_TRANSCRIPTION_MODEL
-                save_settings(app.settings)
                 refresh_models_tab()
                 update_model_status(app)
             else:
@@ -1727,85 +1319,38 @@ def main(splash_window=None):
         threading.Thread(target=worker, daemon=True).start()
         app.root.after(200, check_done)
 
-    app.install_model_btn = ctk.CTkButton(install_row, text="Download & install", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=140, height=32, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=_do_install_standard_model)
+    app.install_model_btn = ctk.CTkButton(install_row, text="Download & install", width=140, height=32, command=_do_install_standard_model)
     app.install_model_btn.pack(side="left")
 
     # Installed block (shown when model is installed): status, size, uninstall
-    installed_card = ctk.CTkFrame(models_card, fg_color=COLORS["card"], corner_radius=UI_RADIUS, border_width=1)
+    installed_card = ctk.CTkFrame(models_card, fg_color=COLORS["card"], border_width=1)
     app.installed_model_size_var = ctk.StringVar(value="")
-    ctk.CTkLabel(installed_card, text="The transcription model is installed.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", padx=UI_PAD_LG, pady=(UI_PAD, 4))
-    ctk.CTkLabel(installed_card, textvariable=app.installed_model_size_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", anchor="w").pack(anchor="w", padx=UI_PAD_LG, pady=(0, UI_PAD))
+    ctk.CTkLabel(installed_card, text="The transcription model is installed.", font=header_font).pack(anchor="w", padx=UI_PAD_LG, pady=(UI_PAD, 4))
+    ctk.CTkLabel(installed_card, textvariable=app.installed_model_size_var, text_color="gray", anchor="w").pack(anchor="w", padx=UI_PAD_LG, pady=(0, UI_PAD))
     installed_btn_row = ctk.CTkFrame(installed_card, fg_color="transparent")
     installed_btn_row.pack(fill="x", padx=UI_PAD_LG, pady=(0, UI_PAD))
     def _do_uninstall_model():
         if not messagebox.askyesno("Uninstall model", f"Delete cached model '{STANDARD_TRANSCRIPTION_MODEL}'? This frees disk space; you can re-download from this tab later."):
             return
-        models, _ = list_installed_transcription_models()
-        m = next((x for x in (models or []) if x["repo_id"] == STANDARD_TRANSCRIPTION_MODEL), None)
-        if not m:
-            messagebox.showerror("Error", "Model not found in cache.", parent=app.root)
-            return
-        ok, err = uninstall_transcription_model(STANDARD_TRANSCRIPTION_MODEL, m["revision_hashes"])
+        ok, err = uninstall_transcription_model()
         if ok:
             messagebox.showinfo("Uninstalled", "Model removed from cache.")
             refresh_models_tab()
             update_model_status(app)
         else:
             messagebox.showerror("Error", err or "Failed to delete.", parent=app.root)
-    ctk.CTkButton(installed_btn_row, text="Uninstall", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=84, height=32, corner_radius=UI_RADIUS, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"], command=_do_uninstall_model).pack(side="left")
+    ctk.CTkButton(installed_btn_row, text="Uninstall", width=84, height=32, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"], command=_do_uninstall_model).pack(side="left")
 
-    def refresh_models_tab(models_err=None):
-        """Refresh Model tab. If models_err is provided, use (models, err) instead of calling list_installed_transcription_models() on this thread."""
-        if models_err is not None:
-            models, err = models_err
-        else:
-            models, err = list_installed_transcription_models()
-        installed_repo_ids = [m["repo_id"] for m in models] if models else []
-        standard_installed = STANDARD_TRANSCRIPTION_MODEL in installed_repo_ids
-        app.settings["transcription_model"] = STANDARD_TRANSCRIPTION_MODEL
-        save_settings(app.settings)
-        if standard_installed:
-            install_card.pack_forget()
-            m = next((x for x in models if x["repo_id"] == STANDARD_TRANSCRIPTION_MODEL), None)
-            app.installed_model_size_var.set(f"Model: {STANDARD_TRANSCRIPTION_MODEL}  ·  Size on disk: {m['size_str']}" if m else f"Model: {STANDARD_TRANSCRIPTION_MODEL}")
-            installed_card.pack(fill="x", padx=UI_PAD_LG, pady=(UI_PAD, UI_PAD_LG))
-        else:
-            installed_card.pack_forget()
-            install_card.pack(fill="x", padx=UI_PAD_LG, pady=(UI_PAD, UI_PAD_LG))
-            app.install_model_btn.configure(state="normal")
-        update_model_status(app, models_err=(models, err))
+    def refresh_models_tab():
+        """Show the install card or the installed card."""
+        shown, hidden = (installed_card, install_card) if is_model_installed() else (install_card, installed_card)
+        hidden.pack_forget()
+        shown.pack(fill="x", padx=UI_PAD_LG, pady=(UI_PAD, UI_PAD_LG))
+        if shown is installed_card:
+            app.installed_model_size_var.set(f"Model: {STANDARD_TRANSCRIPTION_MODEL}  ·  Size on disk: {installed_model_size()}")
+        update_model_status(app)
 
-    def _startup_check_done(models_err):
-        """Called on main thread after background startup check; refreshes Model tab and enables Record when ready."""
-        refresh_models_tab(models_err=models_err)
-        # Pre-warm the transcription subprocess now so the model is loaded before the user clicks Record.
-        # Uses transcription_stop_event (not stop_event) so it survives across recordings.
-        models, _err = models_err
-        installed_ids = [m["repo_id"] for m in models] if models else []
-        if STANDARD_TRANSCRIPTION_MODEL in installed_ids:
-            proc = getattr(app, "transcription_process", None)
-            if proc is None or not proc.is_alive():
-                app.transcription_stop_event.clear()
-                app.transcription_process = start_transcription_subprocess(
-                    app.chunk_queue, app.text_queue, app.transcription_stop_event,
-                    STANDARD_TRANSCRIPTION_MODEL,
-                )
-
-    def _poll_startup_queue():
-        """Poll for startup check result from subprocess (avoids GIL contention; main thread stays responsive)."""
-        try:
-            models_err = app._startup_queue.get_nowait()
-            if app._startup_process is not None and app._startup_process.is_alive():
-                app._startup_process.terminate()
-                app._startup_process.join(timeout=2)
-            app._startup_process = None
-            _startup_check_done(models_err)
-        except queue.Empty:
-            app.root.after(100, _poll_startup_queue)
-
-    # Subprocess was started early (before widget construction) to run in parallel.
-    # Begin polling now that _poll_startup_queue and refresh_models_tab are defined.
-    app.root.after(100, _poll_startup_queue)
+    refresh_models_tab()
 
     # Transcript tab — meeting name and dates at top, then three equal-width columns: Manual Notes | Transcript | AI Summary
     meeting_name_row = ctk.CTkFrame(tab_transcript, fg_color="transparent")
@@ -1813,9 +1358,9 @@ def main(splash_window=None):
     meeting_name_row.grid_columnconfigure(0, weight=1)
     name_line = ctk.CTkFrame(meeting_name_row, fg_color="transparent")
     name_line.grid(row=0, column=0, sticky="w")
-    ctk.CTkLabel(name_line, text="Meeting name:", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small)).pack(side="left", padx=(0, 4), pady=4)
+    ctk.CTkLabel(name_line, text="Meeting name:").pack(side="left", padx=(0, 4), pady=4)
     app.meeting_name_var = ctk.StringVar(value="New Meeting")
-    app.meeting_name_entry = ctk.CTkEntry(name_line, textvariable=app.meeting_name_var, width=280, height=28, placeholder_text="e.g. Team standup", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small))
+    app.meeting_name_entry = ctk.CTkEntry(name_line, textvariable=app.meeting_name_var, width=280, height=28, placeholder_text="e.g. Team standup")
     app.meeting_name_entry.pack(side="left", padx=4, pady=4)
     def _do_generate_meeting_name():
         api_key = get_openai_api_key()
@@ -1846,9 +1391,9 @@ def main(splash_window=None):
                 messagebox.showerror("Generate name failed", name_result, parent=root)
         threading.Thread(target=worker, daemon=True).start()
         root.after(200, check_done)
-    app.generate_name_btn = ctk.CTkButton(name_line, text="Generate name", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=100, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_do_generate_meeting_name, state="disabled")
+    app.generate_name_btn = secondary_button(name_line, text="Generate name", width=100, height=28, command=_do_generate_meeting_name, state="disabled")
     app.generate_name_btn.pack(side="left", padx=4, pady=4)
-    ctk.CTkLabel(name_line, text="Meeting date:", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small)).pack(side="left", padx=(12, 4), pady=4)
+    ctk.CTkLabel(name_line, text="Meeting date:").pack(side="left", padx=(12, 4), pady=4)
     app.meeting_date_var = ctk.StringVar(value=date.today().isoformat())
     app.meeting_date_entry = ctk.CTkEntry(
         name_line,
@@ -1856,21 +1401,16 @@ def main(splash_window=None):
         width=120,
         height=28,
         placeholder_text="YYYY-MM-DD",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
     )
     app.meeting_date_entry.pack(side="left", padx=4, pady=4)
     def _set_meeting_date_today():
         app.meeting_date_var.set(date.today().isoformat())
         schedule_save_meeting()
-    ctk.CTkButton(
+    secondary_button(
         name_line,
         text="Today",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         width=64,
         height=28,
-        corner_radius=UI_RADIUS,
-        fg_color=COLORS["secondary_fg"],
-        hover_color=COLORS["secondary_hover"],
         command=_set_meeting_date_today,
     ).pack(side="left", padx=4, pady=4)
     def _on_meeting_date_focus_out(event=None):
@@ -1888,41 +1428,39 @@ def main(splash_window=None):
         app.generate_name_btn.configure(state="normal" if has_summary else "disabled")
     app._update_generate_name_btn_state = _update_generate_name_btn_state
     app.meeting_dates_var = ctk.StringVar(value="")
-    meeting_dates_lbl = ctk.CTkLabel(meeting_name_row, textvariable=app.meeting_dates_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", anchor="w")
+    meeting_dates_lbl = ctk.CTkLabel(meeting_name_row, textvariable=app.meeting_dates_var, font=tiny_font, text_color="gray", anchor="w")
     meeting_dates_lbl.grid(row=1, column=0, sticky="w", padx=0, pady=(0, 4))
 
     column_toggle_row = ctk.CTkFrame(tab_transcript, fg_color="transparent")
     column_toggle_row.pack(fill="x", padx=UI_PAD_LG, pady=(UI_PAD, 4))
 
     card = ctk.CTkFrame(tab_transcript, fg_color="transparent")
-    card.pack(fill="both", expand=True)
-    for col in (0, 1, 2, 3):
-        card.grid_columnconfigure(col, weight=1, uniform="transcript_cols")
-    card.grid_rowconfigure(0, weight=0)
-    card.grid_rowconfigure(1, weight=0)
-    card.grid_rowconfigure(2, weight=1)
+    card.pack(fill="both", expand=True, padx=UI_PAD_LG - 8)
+    columns = []
 
-    PAD_BELOW_SUBHEADER = 8   # padding below Transcript (and Manual Notes) sub-header
-    PAD_BELOW_AUTO_CHECKBOX = 4   # smaller padding below auto-generate checkbox
+    def _add_column(title):
+        """Return (column, header, line below the header). The content goes into the column after them."""
+        column = ctk.CTkFrame(card, width=1, height=1, fg_color="transparent")
+        column.pack_propagate(False)  # equal widths, whatever is inside
+        columns.append(column)
+        header = ctk.CTkFrame(column, fg_color="transparent")
+        header.pack(fill="x")
+        ctk.CTkLabel(header, text=title, font=header_font, anchor="w").pack(side="left")
+        sub = ctk.CTkFrame(column, height=28, fg_color="transparent")
+        sub.pack_propagate(False)  # same height everywhere, so the text boxes line up
+        sub.pack(fill="x", pady=(0, 8))
+        return column, header, sub
 
-    # Manual Notes (left column)
-    notes_header = ctk.CTkFrame(card, fg_color="transparent")
-    notes_header.grid(row=0, column=0, sticky="ew", padx=(UI_PAD_LG, UI_PAD))
-    ctk.CTkLabel(notes_header, text="Manual Notes", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left")
+    notes_column, notes_header, notes_sub = _add_column("Manual Notes")
     def clear_manual_notes():
         if messagebox.askyesno("Clear manual notes", "Clear all manual notes? This cannot be undone.", parent=root):
             app.manual_notes.delete("1.0", "end")
-    ctk.CTkButton(notes_header, text="Clear", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=50, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=clear_manual_notes).pack(side="right", padx=UI_PAD, pady=4)
-    notes_sub = ctk.CTkFrame(card, fg_color="transparent")
-    notes_sub.grid(row=1, column=0, sticky="ew", padx=(UI_PAD_LG, UI_PAD), pady=(0, PAD_BELOW_SUBHEADER))
-    ctk.CTkLabel(notes_sub, text="Notes will be included in the AI summary.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=400, anchor="w", justify="left").pack(anchor="w")
-    app.manual_notes = ctk.CTkTextbox(card, wrap="word", font=ctk.CTkFont(family=MONO_FONT_FAMILY, size=F.body), corner_radius=8, border_width=0, fg_color=COLORS["textbox_bg"], border_spacing=UI_PAD)
-    app.manual_notes.grid(row=2, column=0, sticky="nsew", padx=(UI_PAD_LG, UI_PAD), pady=(0, UI_PAD))
+    secondary_button(notes_header, text="Clear", width=50, height=28, command=clear_manual_notes).pack(side="right", pady=4)
+    ctk.CTkLabel(notes_sub, text="Notes will be included in the AI summary.", font=tiny_font, text_color="gray", anchor="w").pack(side="left")
+    app.manual_notes = ctk.CTkTextbox(notes_column, wrap="word", font=mono_font, border_spacing=UI_PAD)
+    app.manual_notes.pack(fill="both", expand=True, pady=(0, UI_PAD))
 
-    # Transcript (middle column)
-    card_header = ctk.CTkFrame(card, fg_color="transparent")
-    card_header.grid(row=0, column=1, sticky="ew", padx=UI_PAD)
-    ctk.CTkLabel(card_header, text="Transcript", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left")
+    transcript_column, transcript_header, transcript_sub = _add_column("Transcript")
     def copy_transcript():
         text = _text_for_meeting_action(app, app.current_meeting_id).rstrip()
         if text:
@@ -1933,13 +1471,6 @@ def main(splash_window=None):
         if messagebox.askyesno("Clear transcript", "Clear the entire transcript? This cannot be undone.", parent=root):
             rec_id = getattr(app, "recording_meeting_id", None)
             shown_id = getattr(app, "current_meeting_id", None)
-            if rec_id and not must_flush_widget_before_leave(
-                recording_meeting_id=rec_id, leaving_meeting_id=shown_id
-            ):
-                # This box is not the recording. Keep that transcript; clear only this one.
-                flush_transcript_typewriter_immediate(app)
-            else:
-                cancel_transcript_typewriter_discard_pending(app)
             app.log.delete("1.0", "end")
             app._transcript_tail = tail_after_clear(
                 shown_meeting_id=shown_id,
@@ -1950,37 +1481,26 @@ def main(splash_window=None):
                 _set_recording_transcript(app, "", "")
             if getattr(app, "schedule_save_meeting", None) is not None:
                 app.schedule_save_meeting()
-    ctk.CTkButton(card_header, text="Copy transcript", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=100, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=copy_transcript).pack(side="left", padx=(UI_PAD, 0), pady=4)
-    ctk.CTkButton(card_header, text="Clear", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=50, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=clear_transcript).pack(side="right", padx=UI_PAD, pady=4)
-    transcript_sub = ctk.CTkFrame(card, fg_color="transparent")
-    transcript_sub.grid(row=1, column=1, sticky="ew", padx=UI_PAD, pady=(0, PAD_BELOW_SUBHEADER))
-    ctk.CTkLabel(transcript_sub, text="Transcript will be included in the AI summary.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=400, anchor="w", justify="left").pack(anchor="w")
-    app.log = ctk.CTkTextbox(card, wrap="word", font=ctk.CTkFont(family=MONO_FONT_FAMILY, size=F.body), corner_radius=8, border_width=0, fg_color=COLORS["textbox_bg"], border_spacing=UI_PAD)
-    app.log.grid(row=2, column=1, sticky="nsew", padx=UI_PAD, pady=(0, UI_PAD))
+    secondary_button(transcript_header, text="Copy", width=50, height=28, command=copy_transcript).pack(side="left", padx=(UI_PAD, 0), pady=4)
+    secondary_button(transcript_header, text="Clear", width=50, height=28, command=clear_transcript).pack(side="right", pady=4)
+    ctk.CTkLabel(transcript_sub, text="Transcript will be included in the AI summary.", font=tiny_font, text_color="gray", anchor="w").pack(side="left")
+    app.log = ctk.CTkTextbox(transcript_column, wrap="word", font=mono_font, border_spacing=UI_PAD)
+    app.log.pack(fill="both", expand=True, pady=(0, UI_PAD))
 
-    # AI Summary (right column)
-    summary_header = ctk.CTkFrame(card, fg_color="transparent")
-    summary_header.grid(row=0, column=2, sticky="ew", padx=(UI_PAD, UI_PAD_LG))
-    ctk.CTkLabel(summary_header, text="AI Summary", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left")
+    summary_column, summary_header, summary_sub = _add_column("AI Summary")
     _prompts_for_summary = load_prompts()
     _prompt_names = [p.get("name", "Unnamed") for p in _prompts_for_summary] or ["(No prompts — add in AI Prompts tab)"]
     app.summary_prompt_var = ctk.StringVar(value=_prompt_names[0])
-    app.summary_prompt_menu = ctk.CTkOptionMenu(summary_header, values=_prompt_names, variable=app.summary_prompt_var, width=150, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small))
-    app.summary_prompt_menu.pack(side="left", padx=(UI_PAD, 0), pady=4)
-    app.summary_status_var = ctk.StringVar(value="")
-    app.summary_status_lbl = ctk.CTkLabel(summary_header, textvariable=app.summary_status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray")
+    app.summary_prompt_menu = ctk.CTkOptionMenu(summary_header, values=_prompt_names, variable=app.summary_prompt_var)
 
     app.auto_generate_summary_when_stopping_var = ctk.BooleanVar(value=app.settings.get("auto_generate_summary_when_stopping", False))
     def _on_auto_summary_when_stopping_changed():
         app.settings["auto_generate_summary_when_stopping"] = app.auto_generate_summary_when_stopping_var.get()
         save_settings(app.settings)
-    summary_options_row = ctk.CTkFrame(card, fg_color="transparent")
-    summary_options_row.grid(row=1, column=2, sticky="ew", padx=(UI_PAD, UI_PAD_LG), pady=(0, PAD_BELOW_AUTO_CHECKBOX))
     ctk.CTkCheckBox(
-        summary_options_row, text="Auto-generate summary when recording stops", variable=app.auto_generate_summary_when_stopping_var,
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=_on_auto_summary_when_stopping_changed,
+        summary_sub, text="Auto-generate after recording", variable=app.auto_generate_summary_when_stopping_var, command=_on_auto_summary_when_stopping_changed,
         border_width=1, corner_radius=3, checkbox_width=18, checkbox_height=18
-    ).pack(side="left", padx=0, pady=0)
+    ).pack(side="left")
 
     def _refresh_summary_prompt_menu():
         prompts_list = load_prompts()
@@ -2020,8 +1540,7 @@ def main(splash_window=None):
             manual_notes = ((target_meeting or {}).get("manual_notes") or "").strip()
         app._summary_for_meeting_id = target_meeting_id
         app.summary_generate_btn.configure(state="disabled")
-        app._summary_generating = True
-        _start_summary_pulse(app)
+        _update_summary_border()
         result_holder = []
         def worker():
             model = resolve_model(app.settings, "summary")
@@ -2034,10 +1553,9 @@ def main(splash_window=None):
                 root.after(200, check_done)
                 return
             ok, out = result_holder[0]
-            app._summary_generating = False
-            _clear_summary_pulse(app)
+            app._summary_for_meeting_id = None
+            _update_summary_border()
             app.summary_generate_btn.configure(state="normal")
-            app.summary_status_var.set("")
             if ok:
                 meeting = get_meeting_by_id(app.meetings, target_meeting_id)
                 if meeting:
@@ -2055,9 +1573,9 @@ def main(splash_window=None):
         root.after(200, check_done)
 
     app._do_ai_summary = _do_ai_summary
-    app.summary_generate_btn = ctk.CTkButton(summary_header, text="\u27f3", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.body), width=40, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=_do_ai_summary)
-    app.summary_generate_btn.pack(side="left", padx=(4, 0), pady=4)
-    app.summary_status_lbl.pack(side="left", padx=(UI_PAD, 0), pady=4)
+    app.summary_generate_btn = ctk.CTkButton(summary_header, text="\u27f3", font=ctk.CTkFont(size=14), width=40, height=28, command=_do_ai_summary)
+    app.summary_generate_btn.pack(side="right", pady=4)
+    app.summary_prompt_menu.pack(side="left", fill="x", expand=True, padx=(UI_PAD, 4), pady=4)  # last, so it is what shrinks
 
     def _export_markdown():
         summary = app.summary_text.get("1.0", "end").strip()
@@ -2133,64 +1651,23 @@ def main(splash_window=None):
 
         app._copy_export_reset_after = root.after(1200, _restore_copy_label)
 
-    app.summary_text = ctk.CTkTextbox(card, wrap="word", font=ctk.CTkFont(family=MONO_FONT_FAMILY, size=F.body), corner_radius=8, border_width=0, fg_color=COLORS["textbox_bg"], border_spacing=UI_PAD)
-    app.summary_text.grid(row=2, column=2, sticky="nsew", padx=(UI_PAD, UI_PAD), pady=(0, UI_PAD))
+    app.summary_text = ctk.CTkTextbox(summary_column, wrap="word", font=mono_font, border_spacing=UI_PAD)
+    app.summary_text.pack(fill="both", expand=True, pady=(0, UI_PAD))
 
-    # Ask AI (4th column) — one chat thread per meeting; user can clear with confirmation
-    ask_ai_header = ctk.CTkFrame(card, fg_color="transparent")
-    ask_ai_header.grid(row=0, column=3, sticky="ew", padx=(UI_PAD, UI_PAD_LG))
-    ctk.CTkLabel(ask_ai_header, text="Ask AI", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left")
-    ctk.CTkButton(ask_ai_header, text="Clear", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=50, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=lambda: _ask_ai_clear_chat(app)).pack(side="right", padx=UI_PAD, pady=4)
-    ask_ai_copy_btn = ctk.CTkButton(ask_ai_header, text="\U0001f4cb", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=36, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=lambda: _ask_ai_copy_chat(app))
-    ask_ai_copy_btn.pack(side="right", pady=4)
-    _ask_ai_copy_tt = [None, None]  # [tooltip_win, after_id]
-
-    def _ask_ai_show_copy_tooltip(_e=None):
-        if _ask_ai_copy_tt[0] is not None:
-            return
-        def show():
-            if _ask_ai_copy_tt[0] is not None:
-                return
-            tw = Toplevel(root)
-            tw.overrideredirect(True)
-            tw.attributes("-topmost", True)
-            lbl = TkLabel(tw, text="Copy to clipboard", font=(UI_FONT_FAMILY, max(9, F.tiny)), bg="#2b2b2b", fg="#e0e0e0", padx=8, pady=4, relief="flat")
-            lbl.pack()
-            tw.update_idletasks()
-            bx = ask_ai_copy_btn.winfo_rootx()
-            by = ask_ai_copy_btn.winfo_rooty() + ask_ai_copy_btn.winfo_height() + 4
-            tw.geometry(f"+{bx}+{by}")
-            _ask_ai_copy_tt[0] = tw
-        _ask_ai_copy_tt[1] = root.after(400, show)
-
-    def _ask_ai_hide_copy_tooltip(_e=None):
-        if _ask_ai_copy_tt[1] is not None:
-            root.after_cancel(_ask_ai_copy_tt[1])
-            _ask_ai_copy_tt[1] = None
-        if _ask_ai_copy_tt[0] is not None:
-            _ask_ai_copy_tt[0].destroy()
-            _ask_ai_copy_tt[0] = None
-
-    ask_ai_copy_btn.bind("<Enter>", _ask_ai_show_copy_tooltip)
-    ask_ai_copy_btn.bind("<Leave>", _ask_ai_hide_copy_tooltip)
+    # Ask AI: one chat thread per meeting; user can clear with confirmation
+    ask_ai_column, ask_ai_header, ask_ai_sub = _add_column("Ask AI")
+    secondary_button(ask_ai_header, text="Clear", width=50, height=28, command=lambda: _ask_ai_clear_chat(app)).pack(side="right", pady=4)
+    secondary_button(ask_ai_header, text="Copy", width=50, height=28, command=lambda: _ask_ai_copy_chat(app)).pack(side="right", padx=4, pady=4)
     app.ask_ai_hint_var = ctk.StringVar(value="Ask questions about this meeting.")
-    ask_ai_hint_lbl = ctk.CTkLabel(card, textvariable=app.ask_ai_hint_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=280, anchor="w", justify="left")
-    ask_ai_hint_lbl.grid(row=1, column=3, sticky="w", padx=(UI_PAD, UI_PAD_LG), pady=(0, PAD_BELOW_SUBHEADER))
-    ask_ai_content = ctk.CTkFrame(card, fg_color="transparent")
-    ask_ai_content.grid(row=2, column=3, sticky="nsew", padx=(UI_PAD, UI_PAD_LG), pady=(0, UI_PAD))
-    ask_ai_content.grid_rowconfigure(0, weight=1)
-    ask_ai_content.grid_rowconfigure(1, weight=0)
-    ask_ai_content.grid_columnconfigure(0, weight=1)
-    app.ask_ai_messages_scroll = ctk.CTkScrollableFrame(ask_ai_content, fg_color=COLORS["textbox_bg"], corner_radius=8, border_width=0)
-    app.ask_ai_messages_scroll.grid(row=0, column=0, sticky="nsew")
-    app.ask_ai_messages_scroll.grid_columnconfigure(0, weight=1)
-    ask_ai_input_row = ctk.CTkFrame(ask_ai_content, fg_color="transparent")
-    ask_ai_input_row.grid(row=1, column=0, sticky="ew", pady=(UI_PAD, 0))
-    ask_ai_input_row.grid_columnconfigure(0, weight=1)
-    app.ask_ai_input = ctk.CTkTextbox(ask_ai_input_row, wrap="word", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), height=56, corner_radius=8, border_width=0, fg_color=COLORS["textbox_bg"])
-    app.ask_ai_input.pack(side="left", fill="x", expand=True, padx=(0, UI_PAD))
-    app.ask_ai_send_btn = ctk.CTkButton(ask_ai_input_row, text="\u27a4", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.body), width=40, height=32, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=lambda: _ask_ai_send(app))
-    app.ask_ai_send_btn.pack(side="right")
+    ctk.CTkLabel(ask_ai_sub, textvariable=app.ask_ai_hint_var, font=tiny_font, text_color="gray", anchor="w").pack(side="left")
+    ask_ai_input_row = ctk.CTkFrame(ask_ai_column, fg_color="transparent")
+    ask_ai_input_row.pack(side="bottom", fill="x", pady=UI_PAD)
+    app.ask_ai_send_btn = ctk.CTkButton(ask_ai_input_row, text="\u27a4", font=ctk.CTkFont(size=14), width=40, height=32, command=lambda: _ask_ai_send(app))
+    app.ask_ai_send_btn.pack(side="right", padx=(UI_PAD, 0))
+    app.ask_ai_input = ctk.CTkTextbox(ask_ai_input_row, wrap="word", height=56)
+    app.ask_ai_input.pack(side="left", fill="x", expand=True)
+    app.ask_ai_messages_scroll = ctk.CTkScrollableFrame(ask_ai_column, fg_color=COLORS["textbox_bg"], corner_radius=8)
+    app.ask_ai_messages_scroll.pack(fill="both", expand=True)
 
     def _ask_ai_meeting_has_content():
         notes = (app.manual_notes.get("1.0", "end") or "").strip()
@@ -2230,19 +1707,18 @@ def main(splash_window=None):
             content = (m.get("content") or "").strip()
             if not content:
                 continue
-            wrap_len = 320
-            frame = ctk.CTkFrame(app.ask_ai_messages_scroll, fg_color=COLORS["prompt_item_bg"] if role == "assistant" else ("gray85", "gray28"), corner_radius=8, border_width=0)
+            frame = ctk.CTkFrame(app.ask_ai_messages_scroll, fg_color=COLORS["prompt_item_bg"] if role == "assistant" else ("gray85", "gray28"), corner_radius=8)
             frame.pack(fill="x", pady=4)
             frame.grid_columnconfigure(0, weight=1)
             # Who sent the message: You / AI
             sender_label = "You" if role == "user" else "AI"
             sender_color = ("gray50", "gray55") if role == "user" else ("gray55", "gray50")
-            ctk.CTkLabel(frame, text=sender_label, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny, weight="bold"), text_color=sender_color, anchor="w").pack(anchor="w", padx=10, pady=(8, 2))
+            ctk.CTkLabel(frame, text=sender_label, font=ctk.CTkFont(size=12, weight="bold"), text_color=sender_color, anchor="w").pack(anchor="w", padx=10, pady=(8, 2))
             # Read-only textbox so user can select and copy; same font/size as label, matches frame bg
             msg_fg = COLORS["prompt_item_bg"] if role == "assistant" else ("gray85", "gray28")
             lines_approx = max(1, 1 + content.count("\n") + len(content) // 45)
             height = min(280, max(36, 22 * lines_approx))
-            txt = ctk.CTkTextbox(frame, wrap="word", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), height=int(height), corner_radius=8, border_width=0, fg_color=msg_fg)
+            txt = ctk.CTkTextbox(frame, wrap="word", height=int(height), fg_color=msg_fg)
             txt.pack(anchor="w", padx=10, pady=(0, 8), fill="x", expand=True)
             txt.insert("1.0", content)
             txt.configure(state="disabled")
@@ -2346,71 +1822,27 @@ def main(splash_window=None):
         return None
     app.ask_ai_input.bind("<Return>", _ask_ai_on_return)
 
-    # Column visibility toggles: list of (widget, grid_kwargs) per column
-    app._transcript_column_widgets = [
-        [(notes_header, {"row": 0, "column": 0, "sticky": "ew", "padx": (UI_PAD_LG, UI_PAD)}), (notes_sub, {"row": 1, "column": 0, "sticky": "ew", "padx": (UI_PAD_LG, UI_PAD), "pady": (0, PAD_BELOW_SUBHEADER)}), (app.manual_notes, {"row": 2, "column": 0, "sticky": "nsew", "padx": (UI_PAD_LG, UI_PAD), "pady": (0, UI_PAD)})],
-        [(card_header, {"row": 0, "column": 1, "sticky": "ew", "padx": UI_PAD}), (transcript_sub, {"row": 1, "column": 1, "sticky": "ew", "padx": UI_PAD, "pady": (0, PAD_BELOW_SUBHEADER)}), (app.log, {"row": 2, "column": 1, "sticky": "nsew", "padx": UI_PAD, "pady": (0, UI_PAD)})],
-        [(summary_header, {"row": 0, "column": 2, "sticky": "ew", "padx": (UI_PAD, UI_PAD_LG)}), (summary_options_row, {"row": 1, "column": 2, "sticky": "ew", "padx": (UI_PAD, UI_PAD_LG), "pady": (0, PAD_BELOW_AUTO_CHECKBOX)}), (app.summary_text, {"row": 2, "column": 2, "sticky": "nsew", "padx": (UI_PAD, UI_PAD), "pady": (0, UI_PAD)})],
-        [(ask_ai_header, {"row": 0, "column": 3, "sticky": "ew", "padx": (UI_PAD, UI_PAD_LG)}), (ask_ai_hint_lbl, {"row": 1, "column": 3, "sticky": "w", "padx": (UI_PAD, UI_PAD_LG), "pady": (0, PAD_BELOW_SUBHEADER)}), (ask_ai_content, {"row": 2, "column": 3, "sticky": "nsew", "padx": (UI_PAD, UI_PAD_LG), "pady": (0, UI_PAD)})],
-    ]
+    # Switches to show or hide each column
+    column_vars = [ctk.BooleanVar(value=shown) for shown in app.settings["transcript_columns_visible"]]
 
-    def _apply_transcript_columns_visibility():
-        visible = app.settings.get("transcript_columns_visible", [True, True, True, True])
-        if len(visible) < 4:
-            visible = visible + [True] * (4 - len(visible))
-        for col in range(4):
-            is_visible = bool(visible[col])
-            if is_visible:
-                card.grid_columnconfigure(col, weight=1, minsize=0, uniform="transcript_cols")
-            else:
-                card.grid_columnconfigure(col, weight=0, minsize=0, uniform=f"_hidden_{col}")
-            for widget, kwargs in app._transcript_column_widgets[col]:
-                if is_visible:
-                    widget.grid(**kwargs)
-                else:
-                    widget.grid_remove()
-        card.update_idletasks()
+    def _show_columns():
+        for column in columns:
+            column.pack_forget()
+        for column, var in zip(columns, column_vars):
+            if var.get():
+                column.pack(side="left", fill="both", expand=True, padx=8)
 
-    def _on_column_toggle(col):
-        visible = list(app.settings.get("transcript_columns_visible", [True, True, True, True]))
-        if len(visible) < 4:
-            visible = visible + [True] * (4 - len(visible))
-        new_val = not visible[col]
-        if not new_val and sum(visible) <= 1:
-            app._column_toggle_vars[col].set(True)
+    def _on_column_toggle(var):
+        if not any(v.get() for v in column_vars):
+            var.set(True)  # keep at least one
             return
-        visible[col] = new_val
-        app.settings["transcript_columns_visible"] = visible
+        app.settings["transcript_columns_visible"] = [v.get() for v in column_vars]
         save_settings(app.settings)
-        _apply_transcript_columns_visibility()
+        _show_columns()
 
-    app._column_toggle_vars = []
-    col_labels = ["Notes", "Transcript", "Summary", "Ask AI"]
-    for col in range(4):
-        vis = app.settings.get("transcript_columns_visible", [True, True, True, True])
-        on = vis[col] if col < len(vis) else True
-        var = ctk.BooleanVar(value=on)
-        app._column_toggle_vars.append(var)
-        sw = ctk.CTkSwitch(column_toggle_row, text=col_labels[col], variable=var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=lambda c=col: _on_column_toggle(c))
-        sw.pack(side="left", padx=(0, UI_PAD_LG), pady=2)
-    _apply_transcript_columns_visibility()
-
-    # Re-apply column visibility when the card is resized/configured (e.g. moving window to another monitor)
-    # so that hidden columns stay hidden and weights stay correct after DPI/layout changes.
-    _column_visibility_after_id = [None]  # mutable so nested function can rebind
-
-    def _on_card_configure(_event=None):
-        aid = _column_visibility_after_id[0]
-        if aid is not None:
-            root.after_cancel(aid)
-
-        def _do_apply():
-            _apply_transcript_columns_visibility()
-            _column_visibility_after_id[0] = None
-
-        _column_visibility_after_id[0] = root.after(50, _do_apply)
-
-    card.bind("<Configure>", _on_card_configure)
+    for label, var in zip(["Notes", "Transcript", "Summary", "Ask AI"], column_vars):
+        ctk.CTkSwitch(column_toggle_row, text=label, variable=var, command=lambda v=var: _on_column_toggle(v)).pack(side="left", padx=(0, UI_PAD_LG), pady=2)
+    _show_columns()
 
     def _open_find_dialog(textbox):
         txt = getattr(textbox, "_textbox", None)
@@ -2426,7 +1858,7 @@ def main(splash_window=None):
         d.title("Find")
         d.transient(root)
         d.geometry("320x90")
-        entry = ctk.CTkEntry(d, width=280, placeholder_text="Search…", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small))
+        entry = ctk.CTkEntry(d, width=280, placeholder_text="Search…")
         entry.pack(padx=12, pady=(12, 6), fill="x")
         d.after(50, entry.focus_set)  # focus after dialog is shown so search field is ready for typing
 
@@ -2452,7 +1884,7 @@ def main(splash_window=None):
             clear_highlight()
             d.destroy()
 
-        ctk.CTkButton(d, text="Find next", width=90, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=find_next).pack(pady=(0, 12))
+        ctk.CTkButton(d, text="Find next", width=90, command=find_next).pack(pady=(0, 12))
         entry.bind("<Return>", lambda e: find_next())
         entry.bind("<Escape>", lambda e: close_dialog())
         d.protocol("WM_DELETE_WINDOW", close_dialog)
@@ -2470,20 +1902,15 @@ def main(splash_window=None):
         app.settings["export_prepend_meeting_date"] = app.export_prepend_meeting_date_var.get()
         save_settings(app.settings)
     ctk.CTkCheckBox(
-        export_row, text="Prepend meeting date to export file name", variable=app.export_prepend_meeting_date_var,
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=_on_prepend_meeting_date_changed,
+        export_row, text="Prepend meeting date to export file name", variable=app.export_prepend_meeting_date_var, command=_on_prepend_meeting_date_changed,
         border_width=1, corner_radius=3, checkbox_width=18, checkbox_height=18
     ).pack(side="left", padx=8, pady=4)
-    ctk.CTkButton(export_row, text="Export", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=64, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_export_markdown).pack(side="left", padx=(0, 0), pady=4)
-    copy_btn = ctk.CTkButton(
+    secondary_button(export_row, text="Export", width=64, height=28, command=_export_markdown).pack(side="left", padx=(0, 0), pady=4)
+    copy_btn = secondary_button(
         export_row,
         text="Copy to Clipboard",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         width=148,
         height=28,
-        corner_radius=UI_RADIUS,
-        fg_color=COLORS["secondary_fg"],
-        hover_color=COLORS["secondary_hover"],
         command=_copy_export_to_clipboard,
     )
     copy_btn.pack(side="left", padx=(8, 0), pady=4)
@@ -2585,21 +2012,15 @@ def main(splash_window=None):
             return
         leaving_id = getattr(app, "current_meeting_id", None)
         recording_id = getattr(app, "recording_meeting_id", None)
-        # Commit the box we're leaving before swapping it, including typewriter
-        # text that has not been saved yet. Same-meeting reloads (delete of
-        # another row) still flush so the recording transcript is not rewound.
+        # Commit the box we're leaving before swapping it. Same-meeting reloads (delete
+        # of another row) still commit so the recording transcript is not rewound.
         if leaving_id and (
             leaving_id != meeting["id"]
             or must_flush_widget_before_leave(recording_meeting_id=recording_id, leaving_meeting_id=leaving_id)
         ):
-            flush_transcript_typewriter_immediate(app)
             sync_ui_to_current_meeting()
         app._loading_meeting = True
         try:
-            if not recording_id:
-                cancel_transcript_typewriter_discard_pending(app)
-            else:
-                _cancel_transcript_typewriter_timer(app)
             app.current_meeting_id = meeting["id"]
             app.meeting_name_var.set(meeting.get("meeting_name") or "New Meeting")
             app.meeting_date_var.set(_normalize_meeting_date(meeting.get("meeting_date"), fallback=meeting.get("created_at")))
@@ -2620,13 +2041,8 @@ def main(splash_window=None):
             ensure_meeting_has_ai_chat_messages(meeting)
             app._ask_ai_show_messages(meeting.get("ai_chat_messages", []))
             app._ask_ai_update_send_state()
-            if recording_id and getattr(app, "running", False):
-                try:
-                    _paint_transcript_pulse(app, getattr(app, "_transcript_pulse_phase", 0.0))
-                except Exception:
-                    pass
-                if getattr(app, "_transcript_pulse_id", None) is None and pulse_allowed(getattr(app, "settings", None)):
-                    _start_transcript_pulse(app)
+            _update_transcript_border()
+            _update_summary_border()
         finally:
             app._loading_meeting = False
 
@@ -2656,7 +2072,6 @@ def main(splash_window=None):
     def _select_meeting(meeting_id):
         if meeting_id == app.current_meeting_id:
             return
-        flush_transcript_typewriter_immediate(app)
         _do_save_meeting()
         m = get_meeting_by_id(app.meetings, meeting_id)
         if m:
@@ -2664,7 +2079,6 @@ def main(splash_window=None):
         _update_sidebar_selection_highlight()
 
     def _new_meeting():
-        flush_transcript_typewriter_immediate(app)
         _do_save_meeting()
         new_m = create_meeting("New Meeting")
         app.meetings.insert(0, new_m)
@@ -2681,8 +2095,6 @@ def main(splash_window=None):
             and not getattr(app, "_stopping", False)
         ):
             start_stop(app)
-        else:
-            flush_transcript_typewriter_immediate(app)
         _do_save_meeting()
         delete_meeting_by_id(app.meetings, meeting_id)
         if not app.meetings:
@@ -2726,11 +2138,11 @@ def main(splash_window=None):
             is_current = mid == app.current_meeting_id
             if is_current:
                 row.configure(border_width=2, border_color=COLORS["primary_fg"])
-            lbl = ctk.CTkLabel(row, text=name, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), anchor="w")
+            lbl = ctk.CTkLabel(row, text=name, anchor="w")
             lbl.grid(row=0, column=0, sticky="ew", padx=(UI_PAD, 4), pady=(4, 0))
-            date_lbl = ctk.CTkLabel(row, text=date_str, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), anchor="w", text_color="gray")
+            date_lbl = ctk.CTkLabel(row, text=date_str, font=tiny_font, anchor="w", text_color="gray")
             date_lbl.grid(row=1, column=0, sticky="ew", padx=(UI_PAD, 4), pady=(0, 4))
-            del_btn = ctk.CTkButton(row, text="\u2715", width=28, height=28, font=ctk.CTkFont(size=F.tiny), corner_radius=4, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"])
+            del_btn = ctk.CTkButton(row, text="\u2715", width=28, height=28, font=tiny_font, corner_radius=4, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"])
             del_btn.grid(row=0, column=1, rowspan=2, padx=(0, 4), pady=4)
             del_btn.configure(command=lambda mid=mid: _delete_meeting(mid))
             row.bind("<Button-1>", lambda e, mid=mid: _select_meeting(mid))
@@ -2739,8 +2151,6 @@ def main(splash_window=None):
             app._sidebar_row_cache[mid] = {"row": row, "name_lbl": lbl, "date_lbl": date_lbl}
         app.new_meeting_btn.configure(command=_new_meeting)
         _update_sidebar_selection_highlight()
-        if getattr(app, "_update_sidebar_scrollbar_visibility", None) is not None:
-            root.after_idle(app._update_sidebar_scrollbar_visibility)
 
     app.refresh_sidebar_meetings_list = refresh_sidebar_meetings_list
     refresh_sidebar_meetings_list()
@@ -2768,7 +2178,6 @@ def main(splash_window=None):
     # AI Prompts tab
     prompts_header = ctk.CTkFrame(tab_prompts, fg_color="transparent")
     prompts_header.pack(fill="x", padx=UI_PAD_LG, pady=(UI_PAD, 4))
-    ctk.CTkLabel(prompts_header, text=f"Custom prompt templates for AI Summary. Use {TRANSCRIPT_PLACEHOLDER} for the transcript and {MANUAL_NOTES_PLACEHOLDER} for manual notes from the Transcript tab.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=1000, anchor="w", justify="left").pack(anchor="w", side="left", fill="x", expand=True, padx=(0, UI_PAD))
     prompts_scroll = ctk.CTkScrollableFrame(tab_prompts, fg_color="transparent")
     prompts_scroll.pack(fill="both", expand=True, padx=UI_PAD_LG, pady=UI_PAD)
 
@@ -2778,26 +2187,27 @@ def main(splash_window=None):
         prompts_list = load_prompts()
         _refresh_summary_prompt_menu()
         if not prompts_list:
-            ctk.CTkLabel(prompts_scroll, text="No prompts yet. Click 'Add prompt' to create one.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray").pack(anchor="w", padx=UI_PAD, pady=8)
+            ctk.CTkLabel(prompts_scroll, text="No prompts yet. Click 'Add prompt' to create one.", text_color="gray").pack(anchor="w", padx=UI_PAD, pady=8)
         for p in prompts_list:
-            row = ctk.CTkFrame(prompts_scroll, fg_color=COLORS["prompt_item_bg"], corner_radius=UI_RADIUS)
+            row = ctk.CTkFrame(prompts_scroll, fg_color=COLORS["prompt_item_bg"])
             row.pack(fill="x", pady=6)
-            ctk.CTkLabel(row, text=p.get("name", "Unnamed"), font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.body, weight="bold"), anchor="w").pack(side="left", padx=(UI_PAD_LG, 8), pady=UI_PAD)
+            ctk.CTkLabel(row, text=p.get("name", "Unnamed"), font=ctk.CTkFont(size=14, weight="bold"), anchor="w").pack(side="left", padx=(UI_PAD_LG, 8), pady=UI_PAD)
             def _edit(pid=p["id"]):
-                _open_edit_prompt_dialog(root, pid, refresh_prompts_list, UI_PAD, UI_RADIUS, UI_FONT_FAMILY, F, COLORS)
+                _open_edit_prompt_dialog(root, pid, refresh_prompts_list)
             def _delete(pid=p["id"], pname=p.get("name", "?")):
                 if not messagebox.askyesno("Delete prompt", f"Delete prompt '{pname}'?"):
                     return
                 if delete_prompt(pid):
                     refresh_prompts_list()
                     messagebox.showinfo("Deleted", "Prompt deleted.")
-            ctk.CTkButton(row, text="Edit", width=60, height=28, font=ctk.CTkFont(family=UI_FONT_FAMILY), corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_edit).pack(side="right", padx=4, pady=UI_PAD)
-            ctk.CTkButton(row, text="Delete", width=60, height=28, font=ctk.CTkFont(family=UI_FONT_FAMILY), corner_radius=UI_RADIUS, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"], command=_delete).pack(side="right", padx=(0, UI_PAD_LG), pady=UI_PAD)
+            secondary_button(row, text="Edit", width=60, height=28, command=_edit).pack(side="right", padx=4, pady=UI_PAD)
+            ctk.CTkButton(row, text="Delete", width=60, height=28, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"], command=_delete).pack(side="right", padx=(0, UI_PAD_LG), pady=UI_PAD)
 
     def add_new_prompt():
-        _open_edit_prompt_dialog(root, None, refresh_prompts_list, UI_PAD, UI_RADIUS, UI_FONT_FAMILY, F, COLORS)
+        _open_edit_prompt_dialog(root, None, refresh_prompts_list)
 
-    ctk.CTkButton(prompts_header, text="Add prompt", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=add_new_prompt, width=92).pack(side="right")
+    ctk.CTkButton(prompts_header, text="Add prompt", command=add_new_prompt, width=92).pack(side="right")
+    ctk.CTkLabel(prompts_header, text=f"Custom prompt templates for AI Summary. Use {TRANSCRIPT_PLACEHOLDER} for the transcript and {MANUAL_NOTES_PLACEHOLDER} for manual notes from the Transcript tab.", text_color="gray", wraplength=1000, anchor="w", justify="left").pack(anchor="w", side="left", fill="x", expand=True, padx=(0, UI_PAD))
     refresh_prompts_list()
 
     # Settings tab
@@ -2823,22 +2233,21 @@ def main(splash_window=None):
     else:
         _closest = min(UI_SCALE_OPTIONS[1:], key=lambda t: abs((t[1] or 1.0) - _ui_scale_val))
         _initial_scale_label = _closest[0]
-    ctk.CTkLabel(settings_card, text="Interface scale", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
-    ctk.CTkLabel(settings_card, text="If the app looks too large or too small on your display, choose a fixed scale. Restart the app for changes to take effect.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
+    ctk.CTkLabel(settings_card, text="Interface scale", font=header_font).pack(anchor="w", pady=(0, 4))
+    ctk.CTkLabel(settings_card, text="If the app looks too large or too small on your display, choose a fixed scale. Restart the app for changes to take effect.", text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
     app.ui_scale_var = ctk.StringVar(value=_initial_scale_label)
     def _on_ui_scale_change(choice):
         val = label_to_scale.get(choice)
         app.settings["ui_scale"] = val
         save_settings(app.settings)
         messagebox.showinfo("Scale saved", "Restart the app for the new scale to take effect.", parent=root)
-    app.ui_scale_menu = ctk.CTkOptionMenu(settings_card, values=scale_labels, variable=app.ui_scale_var, width=220, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=_on_ui_scale_change)
+    app.ui_scale_menu = ctk.CTkOptionMenu(settings_card, values=scale_labels, variable=app.ui_scale_var, width=220, command=_on_ui_scale_change)
     app.ui_scale_menu.pack(anchor="w", pady=(0, UI_PAD_LG))
 
     # Incognito / discreet capture chrome
     ctk.CTkLabel(
         settings_card,
-        text="Quieter capture chrome for shared spaces: calm start/stop control, no red recording pulse, bland status. Capture still works the same.",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
+        text="Quieter capture chrome for shared spaces: calm start/stop control, no red recording outline, bland status. Capture still works the same.",
         text_color="gray",
         wraplength=520,
         anchor="w",
@@ -2855,14 +2264,13 @@ def main(splash_window=None):
         settings_card,
         text="Incognito mode",
         variable=app.discreet_mode_var,
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         command=_on_discreet_mode_toggle,
     )
     app.discreet_mode_switch.pack(anchor="w", pady=(0, UI_PAD_LG))
 
     # Auto-save delay
-    ctk.CTkLabel(settings_card, text="Auto-save delay", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
-    ctk.CTkLabel(settings_card, text="How long to wait after edits before saving the current meeting (notes, transcript, AI summary).", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
+    ctk.CTkLabel(settings_card, text="Auto-save delay", font=header_font).pack(anchor="w", pady=(0, 4))
+    ctk.CTkLabel(settings_card, text="How long to wait after edits before saving the current meeting (notes, transcript, AI summary).", text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
     _auto_save_options = ["1 second", "2 seconds", "3 seconds", "5 seconds", "10 seconds"]
     _auto_save_seconds = [1, 2, 3, 5, 10]
     _auto_save_val = app.settings.get("auto_save_delay_seconds", 3)
@@ -2873,15 +2281,15 @@ def main(splash_window=None):
         sec = next((s for o, s in zip(_auto_save_options, _auto_save_seconds) if o == choice), 3)
         app.settings["auto_save_delay_seconds"] = sec
         save_settings(app.settings)
-    app.auto_save_delay_menu = ctk.CTkOptionMenu(settings_card, values=_auto_save_options, variable=app.auto_save_delay_var, width=160, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=_on_auto_save_delay_change)
+    app.auto_save_delay_menu = ctk.CTkOptionMenu(settings_card, values=_auto_save_options, variable=app.auto_save_delay_var, width=160, command=_on_auto_save_delay_change)
     app.auto_save_delay_menu.pack(anchor="w", pady=(0, UI_PAD_LG))
 
     # OpenAI API key (stored securely in user app data)
-    ctk.CTkLabel(settings_card, text="OpenAI API key", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
-    ctk.CTkLabel(settings_card, text="Required for AI Summary. Stored on this device only.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
+    ctk.CTkLabel(settings_card, text="OpenAI API key", font=header_font).pack(anchor="w", pady=(0, 4))
+    ctk.CTkLabel(settings_card, text="Required for AI Summary. Stored on this device only.", text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
     api_key_row = ctk.CTkFrame(settings_card, fg_color="transparent")
     api_key_row.pack(fill="x", pady=(0, UI_PAD_LG))
-    app.openai_key_entry = ctk.CTkEntry(api_key_row, width=400, height=32, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), show="•", placeholder_text="Enter key to save, or leave blank to keep existing")
+    app.openai_key_entry = ctk.CTkEntry(api_key_row, width=400, height=32, show="•", placeholder_text="Enter key to save, or leave blank to keep existing")
     app.openai_key_entry.pack(side="left", padx=(0, UI_PAD))
     def _save_openai_key():
         key = app.openai_key_entry.get().strip()
@@ -2904,18 +2312,17 @@ def main(splash_window=None):
                 app._set_openai_models_enabled(False)
         else:
             messagebox.showerror("Clear failed", "Could not remove the API key file.", parent=root)
-    ctk.CTkButton(api_key_row, text="Save key", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=84, height=32, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=_save_openai_key).pack(side="left")
-    ctk.CTkButton(api_key_row, text="Clear key", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=84, height=32, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=_clear_openai_key).pack(side="left", padx=(UI_PAD, 0))
+    ctk.CTkButton(api_key_row, text="Save key", width=84, height=32, command=_save_openai_key).pack(side="left")
+    secondary_button(api_key_row, text="Clear key", width=84, height=32, command=_clear_openai_key).pack(side="left", padx=(UI_PAD, 0))
     status_text = "A key is already saved. Enter a new key and click Save key to replace it." if get_openai_api_key() else "No key saved yet. Get an API key from platform.openai.com and paste it above."
-    app.openai_key_status_label = ctk.CTkLabel(settings_card, text=status_text, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=520, anchor="w", justify="left")
+    app.openai_key_status_label = ctk.CTkLabel(settings_card, text=status_text, font=tiny_font, text_color="gray", wraplength=520, anchor="w", justify="left")
     app.openai_key_status_label.pack(anchor="w", pady=(0, UI_PAD))
 
     # OpenAI models (per-feature pickers; list cached from models.list)
-    ctk.CTkLabel(settings_card, text="AI models", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(UI_PAD, 4))
+    ctk.CTkLabel(settings_card, text="AI models", font=header_font).pack(anchor="w", pady=(UI_PAD, 4))
     ctk.CTkLabel(
         settings_card,
         text="Choose OpenAI models for Summary, Ask AI, and export naming. Recommended models refresh from your API key.",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         text_color="gray",
         wraplength=520,
         anchor="w",
@@ -2932,21 +2339,19 @@ def main(splash_window=None):
     for _feature, model_key, explicit_key, label in _openai_feature_defs:
         row = ctk.CTkFrame(settings_card, fg_color="transparent")
         row.pack(fill="x", pady=(0, 4))
-        ctk.CTkLabel(row, text=f"{label}:", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=110, anchor="w").pack(side="left")
+        ctk.CTkLabel(row, text=f"{label}:", width=110, anchor="w").pack(side="left")
         var = ctk.StringVar(value=app.settings.get(model_key, FALLBACK_MODEL))
         menu = ctk.CTkOptionMenu(
             row,
             values=[FALLBACK_MODEL, CUSTOM_OPTION],
             variable=var,
             width=220,
-            font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         )
         menu.pack(side="left", padx=(0, UI_PAD))
         custom_entry = ctk.CTkEntry(
             row,
             width=180,
             height=28,
-            font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
             placeholder_text="Model ID",
         )
         app._openai_model_rows.append(
@@ -2966,7 +2371,7 @@ def main(splash_window=None):
     app.openai_models_status_label = ctk.CTkLabel(
         models_action_row,
         textvariable=app.openai_models_status_var,
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny),
+        font=tiny_font,
         text_color="gray",
         wraplength=400,
         anchor="w",
@@ -2976,12 +2381,8 @@ def main(splash_window=None):
     app.openai_models_refresh_btn = ctk.CTkButton(
         models_action_row,
         text="Refresh models",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         width=120,
         height=32,
-        corner_radius=UI_RADIUS,
-        fg_color=COLORS["primary_fg"],
-        hover_color=COLORS["primary_hover"],
     )
     app.openai_models_refresh_btn.pack(side="left")
     ctk.CTkLabel(settings_card, text="", height=8).pack()
@@ -3117,12 +2518,12 @@ def main(splash_window=None):
     _set_openai_models_enabled(bool(get_openai_api_key()))
 
     # Updates: check for new version (GitHub or JSON URL) and prompt to download
-    ctk.CTkLabel(settings_card, text="Updates", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
-    ctk.CTkLabel(settings_card, text="Check for a newer version and open the download page in your browser.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
+    ctk.CTkLabel(settings_card, text="Updates", font=header_font).pack(anchor="w", pady=(0, 4))
+    ctk.CTkLabel(settings_card, text="Check for a newer version and open the download page in your browser.", text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, 6))
     update_row = ctk.CTkFrame(settings_card, fg_color="transparent")
     update_row.pack(fill="x", pady=(0, UI_PAD_LG))
     app.update_check_status_var = ctk.StringVar(value="")
-    app.update_check_status_label = ctk.CTkLabel(update_row, textvariable=app.update_check_status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=400, anchor="w", justify="left")
+    app.update_check_status_label = ctk.CTkLabel(update_row, textvariable=app.update_check_status_var, font=tiny_font, text_color="gray", wraplength=400, anchor="w", justify="left")
     app.update_check_status_label.pack(side="left", padx=(0, UI_PAD))
 
     def _on_update_check_result(has_update, latest_version, download_url, error, from_startup=False):
@@ -3161,13 +2562,12 @@ def main(splash_window=None):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    ctk.CTkButton(update_row, text="Check for updates", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=140, height=32, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=lambda: _do_check_for_updates(from_startup=False)).pack(side="left")
+    ctk.CTkButton(update_row, text="Check for updates", width=140, height=32, command=lambda: _do_check_for_updates(from_startup=False)).pack(side="left")
 
-    ctk.CTkLabel(settings_card, text="Problem reporting", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(UI_PAD_LG, 4))
+    ctk.CTkLabel(settings_card, text="Problem reporting", font=header_font).pack(anchor="w", pady=(UI_PAD_LG, 4))
     ctk.CTkLabel(
         settings_card,
         text="After a crash, email focuses on that error (traceback + short log). “Report a problem…” sends a broader log-based report. Uses mailto: (long drafts may be clipped; full text copied to clipboard when clipped). Set RAPID_SCRIBE_REPORT_EMAIL or edit app/error_report.py.",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         text_color="gray",
         wraplength=520,
         anchor="w",
@@ -3187,15 +2587,11 @@ def main(splash_window=None):
 
     report_row = ctk.CTkFrame(settings_card, fg_color="transparent")
     report_row.pack(fill="x", pady=(0, UI_PAD_LG))
-    ctk.CTkButton(
+    secondary_button(
         report_row,
         text="Report a problem…",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         width=160,
         height=32,
-        corner_radius=UI_RADIUS,
-        fg_color=COLORS["secondary_fg"],
-        hover_color=COLORS["secondary_hover"],
         command=_report_problem_manual,
     ).pack(side="left")
 
@@ -3209,11 +2605,10 @@ def main(splash_window=None):
             _refresh_openai_models(force=False)
     root.after(4000, _run_startup_openai_models_refresh)
 
-    ctk.CTkLabel(settings_card, text="Audio leveling", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
+    ctk.CTkLabel(settings_card, text="Audio leveling", font=header_font).pack(anchor="w", pady=(0, 4))
     ctk.CTkLabel(
         settings_card,
         text="Rapid Scribe evens out your microphone while someone is speaking: a quiet mic is boosted by up to 30 dB, and background noise is never boosted. Input sensitivity sets how loud your voice is made.",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         text_color="gray",
         wraplength=520,
         anchor="w",
@@ -3224,42 +2619,41 @@ def main(splash_window=None):
     def _render_input_sensitivity_label():
         app.input_sensitivity_label_var.set(f"Input sensitivity: {int(round(app.input_sensitivity_var.get() * 100))}%")
     _render_input_sensitivity_label()
-    ctk.CTkLabel(settings_card, textvariable=app.input_sensitivity_label_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small)).pack(anchor="w")
+    ctk.CTkLabel(settings_card, textvariable=app.input_sensitivity_label_var).pack(anchor="w")
     app.input_sensitivity_slider = ctk.CTkSlider(settings_card, from_=0.5, to=3.0, number_of_steps=50, variable=app.input_sensitivity_var, width=280)
     app.input_sensitivity_slider.pack(anchor="w", pady=(0, UI_PAD_LG))
 
-    ctk.CTkLabel(settings_card, text="Capture mode", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(anchor="w", pady=(0, 4))
-    ctk.CTkLabel(settings_card, text="Meeting = in-process mic + system audio (WASAPI loopback on Windows; PulseAudio/PipeWire monitor source on Linux). Loopback device below applies to Meeting mode.", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, UI_PAD))
+    ctk.CTkLabel(settings_card, text="Capture mode", font=header_font).pack(anchor="w", pady=(0, 4))
+    ctk.CTkLabel(settings_card, text="Meeting = in-process mic + system audio (WASAPI loopback on Windows; PulseAudio/PipeWire monitor source on Linux). Loopback device below applies to Meeting mode.", text_color="gray", wraplength=520, anchor="w", justify="left").pack(anchor="w", pady=(0, UI_PAD))
     mode_values = ["Default input", "Loopback (system audio)", "Meeting (mic + loopback)"]
     mode_to_val = {AUDIO_MODE_DEFAULT: mode_values[0], AUDIO_MODE_LOOPBACK: mode_values[1], AUDIO_MODE_MEETING: mode_values[2]}
     val_to_mode = {v: k for k, v in mode_to_val.items()}
     app.audio_mode_var = ctk.StringVar(value=mode_to_val.get(app.settings.get("audio_mode")) or ("Meeting (mic + loopback)" if app.settings.get("audio_mode") == "meeting_ffmpeg" else mode_values[0]))
-    app.audio_mode_menu = ctk.CTkOptionMenu(settings_card, values=mode_values, variable=app.audio_mode_var, width=320, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=lambda v: _apply_settings(app))
+    app.audio_mode_menu = ctk.CTkOptionMenu(settings_card, values=mode_values, variable=app.audio_mode_var, width=320, command=lambda v: _apply_settings(app))
     app.audio_mode_menu.pack(anchor="w", pady=(0, 6))
 
     ctk.CTkLabel(
         settings_card,
-        text="Chunking pathway and noise leveling are developer settings — edit app/dev_config.py and restart to change.",
-        font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
+        text="Chunk lengths and noise leveling are developer settings — edit app/dev_config.py and restart to change.",
         text_color="gray",
         wraplength=520,
         anchor="w",
         justify="left",
     ).pack(anchor="w", pady=(0, UI_PAD_LG))
 
-    ctk.CTkLabel(settings_card, text="Meeting microphone (used when Capture mode = Meeting)", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small, weight="bold")).pack(anchor="w", pady=(UI_PAD, 4))
+    ctk.CTkLabel(settings_card, text="Meeting microphone (used when Capture mode = Meeting)", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(UI_PAD, 4))
     # Device lists loaded in background so main thread never blocks on enumeration.
     app.meeting_mic_var = ctk.StringVar(value="System Default")
-    app.meeting_mic_menu = ctk.CTkOptionMenu(settings_card, values=["System Default", "Loading…"], variable=app.meeting_mic_var, width=400, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=lambda v: _apply_settings(app))
+    app.meeting_mic_menu = ctk.CTkOptionMenu(settings_card, values=["System Default", "Loading…"], variable=app.meeting_mic_var, width=400, command=lambda v: _apply_settings(app))
     app.meeting_mic_menu.pack(anchor="w", pady=(0, UI_PAD_LG))
 
-    ctk.CTkLabel(settings_card, text="Loopback device (used for Loopback mode and for Meeting mode)", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small, weight="bold")).pack(anchor="w", pady=(UI_PAD, 4))
+    ctk.CTkLabel(settings_card, text="Loopback device (used for Loopback mode and for Meeting mode)", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(UI_PAD, 4))
     app.loopback_device_var = ctk.StringVar(value="System Default")
-    app.loopback_device_menu = ctk.CTkOptionMenu(settings_card, values=["System Default", "Loading…"], variable=app.loopback_device_var, width=400, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), command=lambda v: _apply_settings(app))
+    app.loopback_device_menu = ctk.CTkOptionMenu(settings_card, values=["System Default", "Loading…"], variable=app.loopback_device_var, width=400, command=lambda v: _apply_settings(app))
     app.loopback_device_menu.pack(anchor="w", pady=(0, UI_PAD))
 
     def _populate_devices_ui():
-        """Run on main thread after background device enumeration; update menus and capture info label."""
+        """Run on main thread after background device enumeration; update menus."""
         r = getattr(app, "_devices_result", None)
         if r is None:
             return
@@ -3269,7 +2663,6 @@ def main(splash_window=None):
         app.loopback_device_menu.configure(values=r["loopback_options"])
         if r.get("loopback_value"):
             app.loopback_device_var.set(r["loopback_value"])
-        app.capture_dev_info_var.set(r["dev_info"])
         if app._devices_poll_id is not None:
             try:
                 root.after_cancel(app._devices_poll_id)
@@ -3316,18 +2709,8 @@ def main(splash_window=None):
 
     app.input_sensitivity_slider.configure(command=lambda _v: _apply_settings(app))
 
-    # Keep vars for internal status updates, but hide footer lines in the Transcript page UI.
-    app.capture_dev_info_var = ctk.StringVar(value="Capture: … (loading…)")
-    app.model_status_warning_color = COLORS["error_text"][1]
-    app.model_status_label = None
-    # Model status and Record button are updated by _startup_check_done after background check (and optional load).
-
     def _on_app_close():
-        """Flush the recording transcript and stop capture before the window goes away."""
-        try:
-            flush_transcript_typewriter_immediate(app)
-        except Exception:
-            pass
+        """Save the recording transcript and stop capture before the window goes away."""
         commit = getattr(app, "commit_shown_meeting", None)
         if callable(commit):
             try:

@@ -6,7 +6,6 @@ import sys
 import tempfile
 import queue
 import uuid
-from pathlib import Path
 
 import numpy as np
 
@@ -22,16 +21,12 @@ from scipy.signal import resample
 # Constants
 # -----------------------------------------------------------------------------
 SAMPLE_RATE = 16000
-CHANNELS = 1
-CHUNK_DURATION_SEC = 5.0
-CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_DURATION_SEC)
 # In-process Meeting (mic+loopback): capture at 48k, then resample to 16k for ASR
 CAPTURE_SAMPLE_RATE_MEETING = 48000
 FRAMES_PER_READ_MEETING = 4096
 MIXER_GAIN_MEETING = 0.7
 # After Stop, how long to wait for the audio already recorded to be transcribed.
 STOP_DRAIN_SEC = 60.0
-CHUNK_PATH = Path(tempfile.gettempdir()) / "meetings_chunk.wav"
 
 
 def _rms32(chunk: np.ndarray) -> float:
@@ -58,133 +53,16 @@ def _drop_chunk(wav_path):
         pass
 
 
-def _pause_splitter() -> PauseSplitter:
-    return PauseSplitter(
-        max(0.5, dev_config.VAD_MIN_CHUNK_SEC),
-        max(1.0, dev_config.VAD_MAX_CHUNK_SEC),
-        max(0.1, dev_config.VAD_SILENCE_SEC),
-    )
+def pause_splitter() -> PauseSplitter:
+    """Decides where to cut audio into chunks, from the VAD values in dev_config."""
+    min_sec = max(0.5, dev_config.VAD_MIN_CHUNK_SEC)
+    return PauseSplitter(min_sec, max(min_sec, dev_config.VAD_MAX_CHUNK_SEC), max(0.1, dev_config.VAD_SILENCE_SEC))
 
 
-def _take_front_mono_samples(buf: list, n_take: int) -> tuple[np.ndarray, list]:
-    """Pop the first n_take float32 mono samples from a list of 1-D blocks; return (taken, buf)."""
-    if n_take <= 0:
-        return np.array([], dtype=np.float32), buf
-    parts = []
-    remaining = n_take
-    while remaining > 0 and buf:
-        b = buf[0]
-        if len(b) <= remaining:
-            parts.append(b)
-            remaining -= len(b)
-            buf.pop(0)
-        else:
-            parts.append(b[:remaining])
-            buf[0] = b[remaining:]
-            remaining = 0
-    if not parts:
-        return np.array([], dtype=np.float32), buf
-    return np.concatenate(parts).astype(np.float32), buf
-
-
-def capture_worker(device_index, chunk_queue, stop_event, leveler_settings=None, health_queue=None):
-    """Default microphone capture: routes to fixed or VAD worker based on dev_config.CHUNKING_MODE.
-
-    Pathway is set exclusively in app/dev_config.py — not from user-facing settings.
-    """
-    if dev_config.CHUNKING_MODE == "vad":
-        capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings, health_queue)
-    else:
-        capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings, health_queue)
-
-
-def capture_worker_fixed(device_index, chunk_queue, stop_event, leveler_settings=None, health_queue=None):
-    """16 kHz mic capture: fixed-duration chunks.  Duration from dev_config.CHUNK_DURATION_SEC."""
-    duration_sec = max(3.0, min(30.0, dev_config.CHUNK_DURATION_SEC))
-    chunk_samples = int(SAMPLE_RATE * duration_sec)
-
-    block_queue: queue.Queue = queue.Queue(maxsize=200)
-    BLOCK_SIZE = 512
-    temp_dir = os.path.join(os.environ.get("TEMP", tempfile.gettempdir()), "MeetingsChunks")
-    os.makedirs(temp_dir, exist_ok=True)
-
-    def _audio_callback(indata, frames, time_info, status):
-        try:
-            block_queue.put_nowait(indata[:, 0].copy())
-        except queue.Full:
-            pass
-
-    buf: list = []
-    buf_frames = 0
-
-    def _emit_chunk(mono: np.ndarray):
-        if mono.size < chunk_samples:
-            mono = np.pad(mono.astype(np.float32), (0, chunk_samples - mono.size))
-        else:
-            mono = mono[:chunk_samples].astype(np.float32)
-        rms = _rms32(mono)
-        if rms < DIGITAL_SILENCE_RMS:
-            return
-        audio_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
-        wav_path = os.path.join(temp_dir, f"chunk_{uuid.uuid4().hex}.wav")
-        wavfile.write(wav_path, SAMPLE_RATE, audio_int16)
-        diag(
-            "chunk_queued",
-            chunk=chunk_id(wav_path),
-            worker="default_fixed",
-            rms_out=round(rms, 6),
-        )
-        _queue_chunk(chunk_queue, stop_event, wav_path, rms)
-
-    try:
-        with sd.InputStream(
-            device=device_index,
-            channels=1,
-            samplerate=SAMPLE_RATE,
-            blocksize=BLOCK_SIZE,
-            dtype=np.float32,
-            callback=_audio_callback,
-        ):
-            while not stop_event.is_set():
-                try:
-                    block = block_queue.get(timeout=0.3)
-                except queue.Empty:
-                    continue
-                buf.append(block)
-                buf_frames += len(block)
-                while buf_frames >= chunk_samples:
-                    mono, buf = _take_front_mono_samples(buf, chunk_samples)
-                    buf_frames = sum(len(x) for x in buf)
-                    _emit_chunk(mono)
-
-            while not block_queue.empty():
-                try:
-                    block = block_queue.get_nowait()
-                    buf.append(block)
-                    buf_frames += len(block)
-                except queue.Empty:
-                    break
-            while buf_frames >= chunk_samples:
-                mono, buf = _take_front_mono_samples(buf, chunk_samples)
-                buf_frames = sum(len(x) for x in buf)
-                _emit_chunk(mono)
-            if buf_frames > 0:
-                mono, buf = _take_front_mono_samples(buf, buf_frames)
-                _emit_chunk(mono)
-
-    except Exception as e:
-        diag("capture_error", worker="default_fixed", error=str(e))
-        if not stop_event.is_set():
-            try:
-                chunk_queue.put_nowait(("error", str(e)))
-            except queue.Full:
-                pass
-
-
-def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=None, health_queue=None):
+def capture_worker(device_index, chunk_queue, stop_event, leveler_settings=None):
     """16 kHz mic capture, cut at pauses in speech.  Leveling from dev_config.LEVELING_ENABLED."""
     leveler = AudioLeveler(build_leveler_config(leveler_settings))
-    splitter = _pause_splitter()
+    splitter = pause_splitter()
     block_queue: queue.Queue = queue.Queue(maxsize=200)
     BLOCK_SIZE = 512
 
@@ -261,13 +139,12 @@ def capture_worker_vad(device_index, chunk_queue, stop_event, leveler_settings=N
                 pass
 
 
-def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, level_queue=None, settings=None):
+def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, level_queue=None):
     """System-audio capture, resampled to 16 kHz mono.
 
     Windows: WASAPI loopback via PyAudioWPatch. Linux/macOS: the PulseAudio/PipeWire
     monitor source of the output device, read as a normal sounddevice input.
-    Pathway is identical to Default input — fixed windows or VAD — both controlled by
-    dev_config.CHUNKING_MODE and dev_config.CHUNK_DURATION_SEC.  Loopback is never leveled.
+    Cut at pauses in speech, like the microphone. Loopback is never leveled.
     """
     if sys.platform == "win32":
         try:
@@ -279,18 +156,10 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
                 pass
             return
 
-    # Fixed-window constants — only used when CHUNKING_MODE == "fixed".
-    # CHUNK_DURATION_SEC has no effect on the VAD path.
-    if dev_config.CHUNKING_MODE != "vad":
-        _fixed_duration_sec = max(3.0, min(30.0, dev_config.CHUNK_DURATION_SEC))
-        chunk_samples_16k = int(SAMPLE_RATE * _fixed_duration_sec)
-    else:
-        chunk_samples_16k = 0  # unused in VAD path
-
     temp_dir = os.path.join(os.environ.get("TEMP", tempfile.gettempdir()), "MeetingsChunks")
     os.makedirs(temp_dir, exist_ok=True)
 
-    def _emit(mono: np.ndarray, worker_tag: str):
+    def _emit(mono: np.ndarray):
         mono = np.clip(mono.astype(np.float32), -1.0, 1.0)
         rms = _rms32(mono)
         if rms < DIGITAL_SILENCE_RMS:
@@ -298,39 +167,17 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
         chunk_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
         wav_path = os.path.join(temp_dir, f"lb_{uuid.uuid4().hex}.wav")
         wavfile.write(wav_path, SAMPLE_RATE, chunk_int16)
-        diag("chunk_queued", chunk=chunk_id(wav_path), worker=worker_tag, rms_out=round(rms, 6))
+        diag("chunk_queued", chunk=chunk_id(wav_path), worker="loopback", rms_out=round(rms, 6))
         _queue_chunk(chunk_queue, stop_event, wav_path, rms)
 
-    # Fixed-window state
-    fix_buf: list = []
-    fix_frames = 0
-
-    def _feed_fixed(y: np.ndarray):
-        nonlocal fix_buf, fix_frames
-        fix_buf.append(y)
-        fix_frames += len(y)
-        while fix_frames >= chunk_samples_16k:
-            mono, fix_buf = _take_front_mono_samples(fix_buf, chunk_samples_16k)
-            fix_frames = sum(len(x) for x in fix_buf)
-            _emit(mono, "loopback_fixed")
-
-    # Pause-based state (same splitter as capture_worker_vad)
-    vad_splitter = _pause_splitter() if dev_config.CHUNKING_MODE == "vad" else None
-    vad_buf: list = []
-
-    def _feed_vad(y: np.ndarray):
-        nonlocal vad_buf
-        vad_buf.append(y)
-        if vad_splitter.push(y):
-            audio = np.concatenate(vad_buf).astype(np.float32)
-            vad_buf = []
-            _emit(audio, "loopback_vad")
+    splitter = pause_splitter()
+    buf: list = []
 
     def _feed_16k(y: np.ndarray):
-        if dev_config.CHUNKING_MODE == "vad":
-            _feed_vad(y)
-        else:
-            _feed_fixed(y)
+        buf.append(y)
+        if splitter.push(y):
+            _emit(np.concatenate(buf))
+            buf.clear()
 
     # Native-rate batching state shared by both platform loops
     pending = np.array([], dtype=np.float32)
@@ -352,22 +199,13 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
 
     def _finalize(rate: int):
         """Feed leftover native samples, then flush the chunking remainder."""
-        nonlocal pending, fix_buf, fix_frames
+        nonlocal pending
         if len(pending) > 0:
             n_out = int(round(len(pending) * SAMPLE_RATE / rate))
             _feed_16k(resample(pending, n_out).astype(np.float32))
             pending = np.array([], dtype=np.float32)
-        if dev_config.CHUNKING_MODE == "vad":
-            if vad_buf:
-                _emit(np.concatenate(vad_buf).astype(np.float32), "loopback_vad")
-        else:
-            while fix_frames >= chunk_samples_16k:
-                mono, fix_buf = _take_front_mono_samples(fix_buf, chunk_samples_16k)
-                fix_frames = sum(len(x) for x in fix_buf)
-                _emit(mono, "loopback_fixed")
-            if fix_frames > 0:
-                mono, fix_buf = _take_front_mono_samples(fix_buf, fix_frames)
-                _emit(mono, "loopback_fixed")
+        if buf:
+            _emit(np.concatenate(buf))
 
     try:
         if sys.platform == "win32":

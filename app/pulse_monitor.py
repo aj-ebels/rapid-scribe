@@ -12,7 +12,6 @@ the capture code uses: start/stop/close, read(n) -> (frames, overflowed),
 read_available, and context-manager protocol.
 """
 
-import shutil
 import subprocess
 import threading
 from collections import deque
@@ -28,11 +27,6 @@ PACTL_MISSING_MSG = (
     "pactl not found. Install pulseaudio-utils (Ubuntu/Debian: "
     "sudo apt-get install pulseaudio-utils)."
 )
-
-
-def pulse_tools_available() -> bool:
-    """True if the PulseAudio CLI tools needed for the fallback are on PATH."""
-    return shutil.which("pactl") is not None and shutil.which("parec") is not None
 
 
 def _run_pactl(args):

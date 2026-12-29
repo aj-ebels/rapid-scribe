@@ -1,7 +1,6 @@
 """Unit tests for discreet (incognito) capture-chrome helpers."""
 from app.discreet_mode import (
     is_discreet,
-    pulse_allowed,
     should_refresh_idle_status,
     status_for_capture_state,
     volume_meter_visible,
@@ -16,11 +15,6 @@ def test_is_discreet_defaults_false():
     assert is_discreet({}) is False
     assert is_discreet({"discreet_mode": False}) is False
     assert is_discreet({"discreet_mode": True}) is True
-
-
-def test_pulse_allowed_inverse_of_discreet():
-    assert pulse_allowed({"discreet_mode": False}) is True
-    assert pulse_allowed({"discreet_mode": True}) is False
 
 
 def test_volume_meter_hidden_while_incognito_and_shown_when_off():

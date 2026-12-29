@@ -17,7 +17,6 @@ def test_download_retries_closed_huggingface_client(monkeypatch):
     monkeypatch.setattr(transcription, "_reset_huggingface_hub_http_client", fake_reset)
     monkeypatch.setattr(transcription, "_download_transcription_model_once", fake_download)
     monkeypatch.setattr(transcription, "clear_transcription_model_cache", lambda: None)
-    monkeypatch.setattr(transcription, "_invalidate_model_scan_cache", lambda: None)
     monkeypatch.setattr(transcription, "diag", lambda *args, **kwargs: None)
 
     ok, err = transcription.download_transcription_model("example/model")
@@ -57,7 +56,6 @@ def test_download_retries_hub_lookup_error(monkeypatch):
     monkeypatch.setattr(transcription, "_reset_huggingface_hub_http_client", lambda: None)
     monkeypatch.setattr(transcription, "_download_transcription_model_once", fake_download)
     monkeypatch.setattr(transcription, "clear_transcription_model_cache", lambda: None)
-    monkeypatch.setattr(transcription, "_invalidate_model_scan_cache", lambda: None)
     monkeypatch.setattr(transcription, "diag", lambda *args, **kwargs: None)
 
     ok, err = transcription.download_transcription_model("example/model")
@@ -100,7 +98,6 @@ def test_standard_model_falls_back_to_direct_download(monkeypatch):
     monkeypatch.setattr(transcription, "_download_transcription_model_once", fake_hub_download)
     monkeypatch.setattr(transcription, "_download_int8_repo_files_to_app_dir", fake_direct_download)
     monkeypatch.setattr(transcription, "clear_transcription_model_cache", lambda: None)
-    monkeypatch.setattr(transcription, "_invalidate_model_scan_cache", lambda: None)
     monkeypatch.setattr(transcription, "diag", lambda *args, **kwargs: None)
 
     ok, err = transcription.download_transcription_model(transcription.STANDARD_TRANSCRIPTION_MODEL)
@@ -124,17 +121,42 @@ def _hub_repo(tmp_path, monkeypatch, files):
         (snapshot / f).write_text("x")
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.setattr("huggingface_hub.scan_cache_dir", lambda: scan_cache_dir(tmp_path / "hub"))
-    monkeypatch.setattr(transcription, "_get_model_scan_cache_path", lambda: tmp_path / "scan.json")
     monkeypatch.setattr(transcription, "_get_app_model_root", lambda: tmp_path / "models")
     return snapshot
 
 
 def test_partial_download_is_not_reported_as_installed(monkeypatch, tmp_path):
     snapshot = _hub_repo(tmp_path, monkeypatch, ["config.json"])
-    assert transcription.list_installed_transcription_models() == ([], None)
-    assert transcription.list_installed_transcription_models() == ([], None)  # from the scan cache
+    assert not transcription.is_model_installed()
     # An older install has no nemo128.onnx; it still loads, so it still counts.
     for f in transcription.LOAD_REQUIRED_FILES:
         (snapshot / f).write_text("x")
-    models, err = transcription.list_installed_transcription_models()
-    assert [m["repo_id"] for m in models] == [transcription.STANDARD_TRANSCRIPTION_MODEL]
+    assert transcription.is_model_installed()
+    assert transcription.installed_model_size() == "4 B"
+
+
+def test_uninstall_removes_both_copies_and_leaves_other_models(monkeypatch, tmp_path):
+    snapshot = _hub_repo(tmp_path, monkeypatch, transcription.LOAD_REQUIRED_FILES)
+    other = tmp_path / "hub" / "models--someone--else" / "snapshots" / ("b" * 40)
+    other.mkdir(parents=True)
+    (other / "model.onnx").write_text("x")
+    app_copy = tmp_path / "models" / transcription.STANDARD_TRANSCRIPTION_MODEL.replace("/", "--")
+    app_copy.mkdir(parents=True)
+    for f in transcription.INT8_ONLY_FILES:
+        (app_copy / f).write_text("x")
+
+    assert transcription.uninstall_transcription_model() == (True, None)
+
+    assert not transcription.is_model_installed()
+    assert not app_copy.exists()
+    assert not snapshot.exists()
+    assert (other / "model.onnx").exists()
+
+
+def test_uninstall_without_a_hugging_face_cache(monkeypatch, tmp_path):
+    from huggingface_hub import constants, scan_cache_dir
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "none"))
+    monkeypatch.setattr("huggingface_hub.scan_cache_dir", lambda: scan_cache_dir(tmp_path / "none"))
+    monkeypatch.setattr(transcription, "_get_app_model_root", lambda: tmp_path / "models")
+    assert transcription.uninstall_transcription_model() == (True, None)

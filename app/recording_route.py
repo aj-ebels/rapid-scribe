@@ -1,8 +1,8 @@
 """
-Where live transcript text and the recording pulse belong.
+Where live transcript text and the recording border belong.
 
 The transcript box is one widget. Recording is bound to the meeting that was
-on screen when Start was pressed. Text and the red pulse stay with that
+on screen when Start was pressed. Text and the red border stay with that
 meeting when the user selects another one.
 """
 from __future__ import annotations
@@ -99,14 +99,14 @@ def route_transcript_segment(
     return RoutedSegment(DEST_WIDGET, combined, new_tail or "", saved, updated)
 
 
-def pulse_on_shown_transcript(
+def show_recording_border(
     *,
     running: bool,
     discreet: bool,
     recording_meeting_id: Optional[str],
     shown_meeting_id: Optional[str],
 ) -> bool:
-    """Red pulse is drawn on the transcript box only while it shows the recording meeting."""
+    """The transcript box has a red border only while it shows the recording meeting."""
     if not running or discreet:
         return False
     return bool(recording_meeting_id) and recording_meeting_id == shown_meeting_id

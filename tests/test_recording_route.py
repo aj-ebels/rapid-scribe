@@ -1,4 +1,4 @@
-"""Live transcript text and the red pulse stay on the meeting that is recording."""
+"""Live transcript text and the red border stay on the meeting that is recording."""
 from app.recording_route import (
     DEST_DROP,
     DEST_STORE,
@@ -7,8 +7,8 @@ from app.recording_route import (
     deletion_stops_recording,
     must_flush_widget_before_leave,
     named_capture_status,
-    pulse_on_shown_transcript,
     route_transcript_segment,
+    show_recording_border,
     start_recording_meeting,
     tail_after_clear,
     tail_after_show,
@@ -27,7 +27,7 @@ def _route(*, items, tail, recording, shown, stored, widget, exists=True):
     )
 
 
-def test_transcript_and_pulse_stay_with_the_recording_meeting_across_switches():
+def test_transcript_and_border_stay_with_the_recording_meeting_across_switches():
     stored_a = "Hello from A."
     widget_b = "Notes for B"
     recording = start_recording_meeting("A")
@@ -44,7 +44,7 @@ def test_transcript_and_pulse_stay_with_the_recording_meeting_across_switches():
     assert on_a.destination == DEST_WIDGET
     assert on_a.widget_text == "Hello from A. More A."
     assert on_a.recording_transcript == "Hello from A. More A."
-    assert pulse_on_shown_transcript(
+    assert show_recording_border(
         running=True, discreet=False, recording_meeting_id=recording, shown_meeting_id="A"
     )
     assert must_flush_widget_before_leave(recording_meeting_id=recording, leaving_meeting_id="A")
@@ -56,7 +56,7 @@ def test_transcript_and_pulse_stay_with_the_recording_meeting_across_switches():
     )
     assert tail_on_b == on_a.tail
     assert tail_on_b != widget_b[-1]
-    assert not pulse_on_shown_transcript(
+    assert not show_recording_border(
         running=True, discreet=False, recording_meeting_id=recording, shown_meeting_id="B"
     )
 
@@ -79,7 +79,7 @@ def test_transcript_and_pulse_stay_with_the_recording_meeting_across_switches():
         recording_tail=away.tail,
     )
     assert "Still A." in away.recording_transcript
-    assert pulse_on_shown_transcript(
+    assert show_recording_border(
         running=True, discreet=False, recording_meeting_id=recording, shown_meeting_id="A"
     )
 
@@ -131,7 +131,7 @@ def test_stop_while_viewing_another_meeting_keeps_text_and_actions_on_the_owner(
     )
     assert away.recording_transcript == "Meeting A. captured while away"
     assert away.widget_text == "Meeting B only"
-    assert not pulse_on_shown_transcript(
+    assert not show_recording_border(
         running=False, discreet=False, recording_meeting_id="A", shown_meeting_id="A"
     )
     # Auto-summary of the recording, and export/copy of the meeting on screen.
@@ -183,7 +183,7 @@ def test_start_records_the_meeting_on_screen_and_names_it():
     assert switched.recording_transcript == "from B still B"
 
 
-def test_new_meeting_mid_recording_does_not_receive_transcript_or_pulse():
+def test_new_meeting_mid_recording_does_not_receive_transcript_or_border():
     created = _route(
         items=[("keep going", 0.2)],
         tail=".",
@@ -195,7 +195,7 @@ def test_new_meeting_mid_recording_does_not_receive_transcript_or_pulse():
     assert created.destination == DEST_STORE
     assert created.widget_text == ""
     assert created.recording_transcript == "Already. keep going"
-    assert not pulse_on_shown_transcript(
+    assert not show_recording_border(
         running=True, discreet=False, recording_meeting_id="A", shown_meeting_id="C"
     )
 
@@ -245,11 +245,11 @@ def test_clearing_another_meeting_does_not_reset_the_recording_tail():
     assert tail_after_clear(shown_meeting_id="A", recording_meeting_id=None, recording_tail="o") == ""
 
 
-def test_pulse_hides_in_incognito_even_on_the_recording_meeting():
-    assert not pulse_on_shown_transcript(
+def test_border_hides_in_incognito_even_on_the_recording_meeting():
+    assert not show_recording_border(
         running=True, discreet=True, recording_meeting_id="A", shown_meeting_id="A"
     )
-    assert pulse_on_shown_transcript(
+    assert show_recording_border(
         running=True, discreet=False, recording_meeting_id="A", shown_meeting_id="A"
     )
 

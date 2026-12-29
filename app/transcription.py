@@ -3,7 +3,6 @@ Transcription: Parakeet/ONNX ASR model loading, cache, installed-models list, tr
 """
 import contextlib
 import io
-import json
 import os
 import queue
 import shutil
@@ -27,12 +26,6 @@ PARAKEET_MODEL = DEFAULT_TRANSCRIPTION_MODEL
 STANDARD_TRANSCRIPTION_MODEL = DEFAULT_TRANSCRIPTION_MODEL
 _parakeet_model = None
 _parakeet_model_id = None
-
-# Substrings in repo_id that we treat as ASR/transcription models
-ASR_REPO_PATTERNS = (
-    "parakeet", "whisper", "asr", "speech", "stt", "vosk", "gigaam", "canary",
-    "conformer", "transcribe",
-)
 
 # Repos that host both int8 and full-precision files; we only download int8 + metadata (~660 MB vs ~3 GB).
 INT8_ONLY_REPOS = frozenset({
@@ -93,12 +86,6 @@ def clear_transcription_model_cache():
     global _parakeet_model, _parakeet_model_id
     _parakeet_model = None
     _parakeet_model_id = None
-
-
-def is_transcription_model_loaded(model_id=None):
-    """Return True if the given model is currently loaded in memory (ready to transcribe)."""
-    model_id = model_id or PARAKEET_MODEL
-    return _parakeet_model is not None and _parakeet_model_id == model_id
 
 
 @contextlib.contextmanager
@@ -280,7 +267,6 @@ def download_transcription_model(model_id):
             _download_transcription_model_once(model_id)
             # Don't cache in our global; we only needed to trigger the download. Next get_transcription_model() will load from cache.
             clear_transcription_model_cache()
-            _invalidate_model_scan_cache()
             diag("transcription_model_download_ok", model_id=model_id, attempt=attempt + 1)
             return True, None
         except Exception as e:
@@ -294,7 +280,6 @@ def download_transcription_model(model_id):
             diag("transcription_model_direct_download_fallback", model_id=model_id, hub_error=str(last_error))
             _download_int8_repo_files_to_app_dir(model_id)
             clear_transcription_model_cache()
-            _invalidate_model_scan_cache()
             diag("transcription_model_download_ok", model_id=model_id, source="direct")
             return True, None
         except Exception as e:
@@ -307,152 +292,41 @@ def download_transcription_model(model_id):
     return False, _format_download_error(last_error)
 
 
-def run_startup_check_worker(result_queue):
-    """Run in a subprocess to avoid GIL contention with the GUI. Puts (models, err) on result_queue."""
-    try:
-        result = list_installed_transcription_models()
-        result_queue.put(result)
-    except Exception as e:
-        result_queue.put(([], str(e)))
-
-
-def _get_model_scan_cache_path():
-    """Path to the model scan result cache file (avoids expensive scan_cache_dir on repeat startups)."""
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-    elif sys.platform == "darwin":
-        base = str(Path.home() / "Library" / "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "Meetings" / "model_scan_cache.json"
-
-
-def _invalidate_model_scan_cache():
-    """Delete the cached scan result so the next startup re-scans HF cache."""
-    try:
-        _get_model_scan_cache_path().unlink(missing_ok=True)
-    except Exception:
-        pass
-
-
-def _local_model_entries():
-    out = []
-    for repo_id in INT8_ONLY_REPOS:
-        if not _is_app_model_installed(repo_id):
-            continue
-        model_dir = _get_app_model_dir(repo_id)
-        size = _get_dir_size(model_dir)
-        out.append({
-            "repo_id": repo_id,
-            "size_on_disk": size,
-            "size_str": _format_size(size),
-            "revision_hashes": [],
-            "local_path": str(model_dir),
-        })
-    return out
-
-
-def _is_hub_model_complete(repo_id):
-    """False when an interrupted download left only some of the files a known model needs."""
-    if repo_id not in INT8_ONLY_REPOS:
-        return True
+def _hub_model_dir(model_id):
+    """Folder of the model in the Hugging Face cache. None if an interrupted download left files out."""
     from huggingface_hub import try_to_load_from_cache
 
-    return all(isinstance(try_to_load_from_cache(repo_id, f), str) for f in LOAD_REQUIRED_FILES)
+    paths = [try_to_load_from_cache(model_id, f) for f in LOAD_REQUIRED_FILES]
+    return Path(paths[0]).parent if all(isinstance(p, str) for p in paths) else None
 
 
-def _merge_model_entries(hub_models, local_models):
-    out = [m for m in hub_models or [] if _is_hub_model_complete(m.get("repo_id"))]
-    existing = {m.get("repo_id") for m in out}
-    for model in local_models:
-        if model["repo_id"] not in existing:
-            out.append(model)
-    out.sort(key=lambda x: x["repo_id"])
-    return out
+def _installed_model_dir(model_id):
+    return _get_app_model_dir(model_id) if _is_app_model_installed(model_id) else _hub_model_dir(model_id)
 
 
-def list_installed_transcription_models():
-    """List cached Hugging Face models that look like ASR/transcription. Returns (list, error)."""
-    local_models = _local_model_entries()
-    # Fast path: return cached result if the HF hub directory hasn't changed since last scan.
-    cache_path = _get_model_scan_cache_path()
-    if cache_path.exists():
-        try:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-            hf_dir = Path(cached.get("hf_cache_dir", ""))
-            cached_mtime = cached.get("hf_dir_mtime")
-            if hf_dir.is_dir() and cached_mtime is not None:
-                if abs(hf_dir.stat().st_mtime - cached_mtime) < 1.0:
-                    return _merge_model_entries(cached["models"], local_models), None
-        except Exception:
-            pass
+def is_model_installed(model_id=STANDARD_TRANSCRIPTION_MODEL):
+    return _installed_model_dir(model_id) is not None
 
-    # Slow path: run the full Hugging Face cache scan.
+
+def installed_model_size(model_id=STANDARD_TRANSCRIPTION_MODEL):
+    """Size on disk as text, e.g. "652.1 MB"."""
+    return _format_size(_get_dir_size(_installed_model_dir(model_id)))
+
+
+def uninstall_transcription_model(model_id=STANDARD_TRANSCRIPTION_MODEL):
+    """Delete the model from the app folder and the Hugging Face cache. Returns (success, error_message)."""
+    from huggingface_hub import scan_cache_dir
+    from huggingface_hub.utils import CacheNotFound
+
     try:
-        from huggingface_hub import scan_cache_dir
-    except ImportError:
-        return local_models, None if local_models else "huggingface_hub not installed"
-    try:
-        cache = scan_cache_dir()
-    except Exception as e:
-        return local_models, None if local_models else str(e)
-    out = []
-    for repo in cache.repos:
-        if repo.repo_type != "model":
-            continue
-        rid = (repo.repo_id or "").lower()
-        if not any(p in rid for p in ASR_REPO_PATTERNS):
-            continue
-        out.append({
-            "repo_id": repo.repo_id,
-            "size_on_disk": repo.size_on_disk,
-            "size_str": _format_size(repo.size_on_disk),
-            "revision_hashes": [r.commit_hash for r in repo.revisions],
-        })
-
-    # Write result to cache so the next startup can skip the scan.
-    try:
-        from huggingface_hub.constants import HF_HUB_CACHE
-        hf_dir = Path(HF_HUB_CACHE)
-    except Exception:
-        hf_dir = Path.home() / ".cache" / "huggingface" / "hub"
-    if hf_dir.is_dir():
+        if _get_app_model_dir(model_id).is_dir():
+            shutil.rmtree(_get_app_model_dir(model_id))
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(cache_path, "w", encoding="utf-8") as f:
-                json.dump({
-                    "hf_cache_dir": str(hf_dir),
-                    "hf_dir_mtime": hf_dir.stat().st_mtime,
-                    "models": out,
-                }, f, indent=2)
-        except Exception:
-            pass
-
-    return _merge_model_entries(out, local_models), None
-
-
-def uninstall_transcription_model(repo_id, revision_hashes):
-    """Remove a cached model from the Hugging Face cache. Returns (success, error_message)."""
-    local_model_dir = _get_app_model_dir(repo_id)
-    if local_model_dir.is_dir() and not revision_hashes:
-        try:
-            shutil.rmtree(local_model_dir)
-            _invalidate_model_scan_cache()
+            cache = scan_cache_dir()
+        except CacheNotFound:
             return True, None
-        except Exception as e:
-            return False, str(e)
-    if not revision_hashes:
-        return False, "No revisions to delete"
-    try:
-        from huggingface_hub import scan_cache_dir
-    except ImportError:
-        return False, "huggingface_hub not installed"
-    try:
-        cache = scan_cache_dir()
-        strategy = cache.delete_revisions(*revision_hashes)
-        strategy.execute()
-        _invalidate_model_scan_cache()
+        revisions = [r.commit_hash for repo in cache.repos if repo.repo_id == model_id for r in repo.revisions]
+        cache.delete_revisions(*revisions).execute()
         return True, None
     except Exception as e:
         return False, str(e)

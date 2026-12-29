@@ -107,7 +107,7 @@ def _load_wav_16k_mono(path: Path) -> np.ndarray:
 
 
 def _run_vad(audio: np.ndarray, min_sec: float, max_sec: float, sil_sec: float) -> list[np.ndarray]:
-    """Cut audio at pauses in speech, as capture_worker_loopback does in VAD mode."""
+    """Cut audio at pauses in speech, as capture_worker_loopback does."""
     splitter = PauseSplitter(max(0.5, min_sec), max(1.0, max_sec), max(0.1, sil_sec))
     buf: list[np.ndarray] = []
     chunks: list[np.ndarray] = []
@@ -123,7 +123,7 @@ def _run_vad(audio: np.ndarray, min_sec: float, max_sec: float, sil_sec: float) 
 
 
 def _run_fixed(audio: np.ndarray, duration_sec: float) -> list[np.ndarray]:
-    """Slice audio into fixed-duration windows (same logic as capture_worker_fixed)."""
+    """Slice audio into fixed-duration windows, for comparison. The app itself only cuts at pauses."""
     chunk_samples = int(SAMPLE_RATE * max(3.0, duration_sec))
     chunks = []
     for start in range(0, len(audio), chunk_samples):
