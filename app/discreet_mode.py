@@ -17,14 +17,9 @@ def is_discreet(settings: Optional[dict]) -> bool:
     return bool(settings.get("discreet_mode", False))
 
 
-def pulse_allowed(settings: Optional[dict]) -> bool:
-    """Recording transcript pulse is allowed only when not discreet."""
-    return not is_discreet(settings)
-
-
 def volume_meter_visible(settings: Optional[dict]) -> bool:
     """Live input level is shown only when incognito is off."""
-    return pulse_allowed(settings)
+    return not is_discreet(settings)
 
 
 def should_refresh_idle_status(current: Optional[str]) -> bool:

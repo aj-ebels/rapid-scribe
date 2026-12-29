@@ -99,7 +99,7 @@ def app(tmp_path):
     a.volume_bar = None
     a.mixer, a.recorder, a.capture_thread, a.capture_threads = None, _Recorder(wav), None, []
     a.start_btn, a.stop_btn, a.status_var = _Widget(), None, _Var()
-    a._transcript_text_backlog, a._transcript_tail = [], ""
+    a._transcript_tail = ""
     a._save_meetings_queue = queue.Queue()
     a.transcription_process = _Proc()
     a.auto_generate_summary_when_stopping_var = _Var(True)

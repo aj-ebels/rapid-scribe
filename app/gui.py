@@ -2,7 +2,6 @@
 GUI and app controller: CustomTkinter window, tabs, start/stop recording, prompts dialog.
 """
 import copy
-import math
 import multiprocessing
 import sys
 import queue
@@ -26,7 +25,6 @@ from . import __version__ as app_version
 from .settings import load_settings, save_settings, AUDIO_MODE_DEFAULT, AUDIO_MODE_LOOPBACK, AUDIO_MODE_MEETING
 from .discreet_mode import (
     is_discreet,
-    pulse_allowed,
     should_refresh_idle_status,
     status_for_capture_state,
     volume_meter_visible,
@@ -39,8 +37,8 @@ from .recording_route import (
     deletion_stops_recording,
     must_flush_widget_before_leave,
     named_capture_status,
-    pulse_on_shown_transcript,
     route_transcript_segment,
+    show_recording_border,
     start_recording_meeting,
     tail_after_clear,
     tail_after_show,
@@ -107,9 +105,6 @@ else:
     from .audio_mixer_sd import AudioMixerSD as AudioMixer
 from .chunk_recorder import ChunkRecorder
 
-# Live transcript “roll in”: one code point per tick (ms between ticks).
-TRANSCRIPT_TYPEWRITER_MS = 10
-
 
 def _discard_pending_chunks(chunk_queue):
     """Drain chunk_queue and delete the associated temp WAV files.
@@ -148,16 +143,6 @@ def _discard_pending_text(text_queue):
             break
     if discarded:
         diag("text_queue_drained", discarded=discarded)
-
-
-def _cancel_transcript_typewriter_timer(app):
-    aid = getattr(app, "_transcript_typewriter_after_id", None)
-    if aid is not None:
-        try:
-            app.root.after_cancel(aid)
-        except Exception:
-            pass
-    app._transcript_typewriter_after_id = None
 
 
 def _drain_meetings_save_queue(app):
@@ -270,17 +255,8 @@ def _route_items(app, items):
 
 
 def _text_for_meeting_action(app, subject_id):
-    """Transcript for summary, export, copy, or Ask AI.
-
-    Flushes the typewriter first when the box on screen is the recording,
-    so the action sees text that has arrived but not finished animating.
-    """
-    rec_id = getattr(app, "recording_meeting_id", None)
+    """Transcript for summary, export, copy, or Ask AI."""
     shown = getattr(app, "current_meeting_id", None)
-    if subject_id and subject_id == shown and must_flush_widget_before_leave(
-        recording_meeting_id=rec_id, leaving_meeting_id=shown
-    ):
-        flush_transcript_typewriter_immediate(app)
     meeting = get_meeting_by_id(getattr(app, "meetings", None) or [], subject_id) if subject_id else None
     widget = _transcript_widget_text(app) if subject_id and subject_id == shown else ""
     stored = ((meeting or {}).get("transcript") or "") if meeting else ""
@@ -292,66 +268,18 @@ def _text_for_meeting_action(app, subject_id):
     )
 
 
-def _emit_plain_transcript(app, text, tail):
-    """Write an already-joined string to the recording meeting (no re-join)."""
-    if not text:
-        app._transcript_tail = tail
+def _deliver_transcript_items(app, items):
+    """Join new text from the transcription worker and add it to the recording meeting."""
+    routed = _route_items(app, items)
+    if routed.destination == DEST_DROP:
         return
-    rec_id, meeting, shown, stored = _recording_binding(app)
-    dest = transcript_destination(
-        recording_meeting_id=rec_id,
-        shown_meeting_id=shown,
-        recording_meeting_exists=meeting is not None,
-    )
-    if dest == DEST_DROP:
-        return
-    if dest == DEST_STORE:
-        _set_recording_transcript(app, (stored or "") + text, tail)
-        return
-    log = getattr(app, "log", None)
-    if log is not None:
-        try:
-            log.insert("end", text)
-            log.see("end")
-        except Exception:
-            pass
-    app._transcript_tail = tail
-
-
-def _apply_routed_segment(app, routed, *, animate):
-    if routed.destination == DEST_DROP or not routed.combined:
-        if routed.destination != DEST_DROP:
-            app._transcript_tail = routed.tail
-        return
-    if routed.destination == DEST_STORE:
+    if routed.destination == DEST_STORE and routed.combined:
         _set_recording_transcript(app, routed.recording_transcript, routed.tail)
         return
-    if animate:
-        app._transcript_typewriter_buffer = routed.combined
-        app._transcript_typewriter_index = 0
-        app._transcript_typewriter_segment_tail = routed.tail
-        _tick_transcript_typewriter(app)
-        return
-    _emit_plain_transcript(app, routed.combined, routed.tail)
-
-
-def _transcript_typewriter_flush_backlog_now(app):
-    """Append any pending joined backlog immediately (no animation). Updates _transcript_tail."""
-    backlog = getattr(app, "_transcript_text_backlog", None)
-    if not backlog:
-        return
-    items = list(backlog)
-    backlog.clear()
-    _apply_routed_segment(app, _route_items(app, items), animate=False)
-
-
-def _finish_transcript_typewriter_segment(app):
-    app._transcript_typewriter_after_id = None
-    app._transcript_tail = getattr(app, "_transcript_typewriter_segment_tail", "\n")
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
-    _process_transcript_text_backlog(app)
+    if routed.combined:
+        app.log.insert("end", routed.combined)
+        app.log.see("end")
+    app._transcript_tail = routed.tail
 
 
 def _apply_generated_name(app, meeting_id, name):
@@ -365,63 +293,6 @@ def _apply_generated_name(app, meeting_id, name):
     update_meeting_fields(meeting, meeting_name=name)
     _queue_meetings_save(app)
     app.refresh_sidebar_meetings_list()
-
-
-def _tick_transcript_typewriter(app):
-    app._transcript_typewriter_after_id = None
-    buf = getattr(app, "_transcript_typewriter_buffer", "")
-    i = getattr(app, "_transcript_typewriter_index", 0)
-    if i >= len(buf):
-        _finish_transcript_typewriter_segment(app)
-        return
-    ch = buf[i]
-    try:
-        app.log.insert("end", ch)
-        app.log.see("end")
-    except Exception:
-        pass
-    app._transcript_typewriter_index = i + 1
-    app._transcript_typewriter_after_id = app.root.after(
-        TRANSCRIPT_TYPEWRITER_MS,
-        lambda: _tick_transcript_typewriter(app),
-    )
-
-
-def _process_transcript_text_backlog(app):
-    """If not currently animating, join backlog and deliver it to the recording meeting."""
-    if getattr(app, "_transcript_typewriter_after_id", None) is not None:
-        return
-    backlog = getattr(app, "_transcript_text_backlog", None)
-    if not backlog:
-        return
-    items = list(backlog)
-    backlog.clear()
-    _apply_routed_segment(app, _route_items(app, items), animate=True)
-
-
-def flush_transcript_typewriter_immediate(app):
-    """Cancel animation; append any partial segment and pending backlog in one go (e.g. on Stop)."""
-    _cancel_transcript_typewriter_timer(app)
-    buf = getattr(app, "_transcript_typewriter_buffer", "")
-    i = getattr(app, "_transcript_typewriter_index", 0)
-    rest = buf[i:] if buf and i < len(buf) else ""
-    segment_tail = getattr(app, "_transcript_typewriter_segment_tail", "\n")
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
-    if rest:
-        _emit_plain_transcript(app, rest, segment_tail)
-    _transcript_typewriter_flush_backlog_now(app)
-
-
-def cancel_transcript_typewriter_discard_pending(app):
-    """Stop animation and drop buffered queue items without writing them (clear / load meeting)."""
-    _cancel_transcript_typewriter_timer(app)
-    if getattr(app, "_transcript_text_backlog", None) is not None:
-        app._transcript_text_backlog.clear()
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
 
 
 def poll_text_queue(app, generation=None):
@@ -448,8 +319,7 @@ def poll_text_queue(app, generation=None):
     all_text_in = any(isinstance(i, EndOfRecording) and i.session == generation for i in items)
     items = [i for i in items if not isinstance(i, EndOfRecording)]
     if items:
-        app._transcript_text_backlog.extend(items)
-        _process_transcript_text_backlog(app)
+        _deliver_transcript_items(app, items)
 
     if items and getattr(app, "schedule_save_meeting", None) is not None:
         app.schedule_save_meeting()
@@ -515,7 +385,6 @@ def _finish_stop(app, all_text_in):
     if not all_text_in:
         diag("stop_text_incomplete")
         _discard_pending_chunks(app.chunk_queue)
-    flush_transcript_typewriter_immediate(app)
     commit = getattr(app, "commit_shown_meeting", None)
     if callable(commit):
         try:
@@ -713,7 +582,6 @@ def start_stop(app):
         app._stop_captured = False
         app._stop_deadline = time.monotonic() + STOP_DRAIN_SEC
         summary_meeting_id = getattr(app, "recording_meeting_id", None) or getattr(app, "current_meeting_id", None)
-        flush_transcript_typewriter_immediate(app)
         commit = getattr(app, "commit_shown_meeting", None)
         if callable(commit):
             try:
@@ -735,9 +603,6 @@ def start_stop(app):
         app.start_btn.configure(state="disabled")
         if getattr(app, "stop_btn", None) is not None:
             app.stop_btn.configure(state="disabled")
-        _clear = getattr(app, "_clear_transcript_pulse", None)
-        if _clear is not None:
-            _clear(app)
         app.status_var.set("Stopping...")
         _safe_apply_discreet_chrome(app)
 
@@ -908,9 +773,6 @@ def start_stop(app):
     if getattr(app, "apply_discreet_chrome", None) is not None:
         _safe_apply_discreet_chrome(app)
     else:
-        _start = getattr(app, "_start_transcript_pulse", None)
-        if _start is not None:
-            _start(app)
         loud = getattr(app, "_capturing_status_loud", "Recording & transcribing…")
         if getattr(app, "status_var", None) is not None:
             app.status_var.set(
@@ -1074,141 +936,27 @@ def main(splash_window=None):
         "textbox_bg": ("gray97", "gray14"),
         "prompt_item_bg": ("gray90", "gray22"),
     }
-    # Subtle pulsing outline for recording (red) / generating (blue) states (smooth color transition)
-    PULSE_BORDER_RED_DIM = "#b44"
-    PULSE_BORDER_RED_BRIGHT = "#e88"
-    PULSE_BORDER_BLUE_DIM = "#48a"
-    PULSE_BORDER_BLUE_BRIGHT = "#8cf"
-    PULSE_BORDER_WIDTH = 2
-    PULSE_TICK_MS = 40
-    PULSE_CYCLE_SEC = 1.8
+    # Outline of the transcript box while recording, and of the summary box while generating
+    RECORDING_BORDER = "#d66"
+    GENERATING_BORDER = "#6ad"
 
-    def _hex_to_rgb(hex_str):
-        h = hex_str.lstrip("#")
-        if len(h) == 3:
-            h = "".join(c * 2 for c in h)
-        return tuple(int(h[i : i + 2], 16) for i in (0, 2, 4))
-
-    def _rgb_to_hex(r, g, b):
-        return "#{:02x}{:02x}{:02x}".format(int(r), int(g), int(b))
-
-    _pulse_rgb_red_dim = _hex_to_rgb(PULSE_BORDER_RED_DIM)
-    _pulse_rgb_red_bright = _hex_to_rgb(PULSE_BORDER_RED_BRIGHT)
-    _pulse_rgb_blue_dim = _hex_to_rgb(PULSE_BORDER_BLUE_DIM)
-    _pulse_rgb_blue_bright = _hex_to_rgb(PULSE_BORDER_BLUE_BRIGHT)
-
-    def _pulse_color(phase_rad, dim_rgb, bright_rgb):
-        """Phase in radians; 0.5 + 0.5*sin(phase) gives smooth 0..1 blend."""
-        blend = 0.5 + 0.5 * math.sin(phase_rad)
-        r = dim_rgb[0] + (bright_rgb[0] - dim_rgb[0]) * blend
-        g = dim_rgb[1] + (bright_rgb[1] - dim_rgb[1]) * blend
-        b = dim_rgb[2] + (bright_rgb[2] - dim_rgb[2]) * blend
-        return _rgb_to_hex(r, g, b)
-
-    def _clear_transcript_pulse(app):
-        if getattr(app, "_transcript_pulse_id", None) is not None:
-            try:
-                app.root.after_cancel(app._transcript_pulse_id)
-            except Exception:
-                pass
-            app._transcript_pulse_id = None
-        if getattr(app, "log", None) is not None:
-            try:
-                app.log.configure(border_width=0)
-            except Exception:
-                pass
-
-    def _paint_transcript_pulse(app, phase):
-        """Draw the red border only when the box on screen is the recording meeting."""
-        show = pulse_on_shown_transcript(
+    def _update_transcript_border():
+        """Red border only when the box on screen is the meeting being recorded."""
+        if getattr(app, "log", None) is None:
+            return
+        show = show_recording_border(
             running=bool(getattr(app, "running", False)),
             discreet=is_discreet(getattr(app, "settings", None)),
             recording_meeting_id=getattr(app, "recording_meeting_id", None),
             shown_meeting_id=getattr(app, "current_meeting_id", None),
         )
-        if show:
-            app.log.configure(
-                border_width=PULSE_BORDER_WIDTH,
-                border_color=_pulse_color(phase, _pulse_rgb_red_dim, _pulse_rgb_red_bright),
-            )
-        else:
-            app.log.configure(border_width=0)
+        app.log.configure(border_width=2 if show else 0, border_color=RECORDING_BORDER)
 
-    def _tick_transcript_pulse(app):
-        app._transcript_pulse_id = None
-        if not getattr(app, "running", False) or not pulse_allowed(getattr(app, "settings", None)):
-            _clear_transcript_pulse(app)
-            return
-        phase = getattr(app, "_transcript_pulse_phase", 0.0)
-        on_recording = pulse_on_shown_transcript(
-            running=True,
-            discreet=False,
-            recording_meeting_id=getattr(app, "recording_meeting_id", None),
-            shown_meeting_id=getattr(app, "current_meeting_id", None),
-        )
-        if not on_recording:
-            try:
-                app.log.configure(border_width=0)
-            except Exception:
-                pass
-            return
-        try:
-            _paint_transcript_pulse(app, phase)
-        except Exception:
-            pass
-        app._transcript_pulse_phase = phase + (2 * math.pi * PULSE_TICK_MS / 1000.0 / PULSE_CYCLE_SEC)
-        app._transcript_pulse_id = app.root.after(PULSE_TICK_MS, lambda: _tick_transcript_pulse(app))
-
-    def _start_transcript_pulse(app):
-        if not pulse_allowed(getattr(app, "settings", None)):
-            _clear_transcript_pulse(app)
-            return
-        # Cancel any in-flight timer so start + apply_discreet_chrome cannot double-schedule.
-        if getattr(app, "_transcript_pulse_id", None) is not None:
-            try:
-                app.root.after_cancel(app._transcript_pulse_id)
-            except Exception:
-                pass
-            app._transcript_pulse_id = None
-        app._transcript_pulse_phase = 0.0
-        _tick_transcript_pulse(app)
-
-    def _clear_summary_pulse(app):
-        if getattr(app, "_summary_pulse_id", None) is not None:
-            try:
-                app.root.after_cancel(app._summary_pulse_id)
-            except Exception:
-                pass
-            app._summary_pulse_id = None
-        if getattr(app, "summary_text", None) is not None:
-            try:
-                app.summary_text.configure(border_width=0)
-            except Exception:
-                pass
-
-    def _tick_summary_pulse(app):
-        app._summary_pulse_id = None
-        if not getattr(app, "_summary_generating", False):
-            _clear_summary_pulse(app)
-            return
-        # Only show blue outline for the meeting that triggered the request (not the one currently selected if user switched)
-        if app.current_meeting_id != getattr(app, "_summary_for_meeting_id", None):
-            try:
-                app.summary_text.configure(border_width=0)
-            except Exception:
-                pass
-        else:
-            phase = getattr(app, "_summary_pulse_phase", 0.0)
-            try:
-                app.summary_text.configure(border_width=PULSE_BORDER_WIDTH, border_color=_pulse_color(phase, _pulse_rgb_blue_dim, _pulse_rgb_blue_bright))
-            except Exception:
-                pass
-            app._summary_pulse_phase = phase + (2 * math.pi * PULSE_TICK_MS / 1000.0 / PULSE_CYCLE_SEC)
-        app._summary_pulse_id = app.root.after(PULSE_TICK_MS, lambda: _tick_summary_pulse(app))
-
-    def _start_summary_pulse(app):
-        app._summary_pulse_phase = 0.0
-        _tick_summary_pulse(app)
+    def _update_summary_border():
+        """Blue border only on the meeting whose summary is being generated."""
+        generating_id = getattr(app, "_summary_for_meeting_id", None)
+        show = generating_id is not None and generating_id == app.current_meeting_id
+        app.summary_text.configure(border_width=2 if show else 0, border_color=GENERATING_BORDER)
 
     if sys.platform == "win32":
         UI_FONT_FAMILY = "Segoe UI"
@@ -1257,11 +1005,6 @@ def main(splash_window=None):
     # Slight buffering avoids immediate chunk drops during transient CPU spikes.
     app.chunk_queue = multiprocessing.Queue(maxsize=3)
     app.text_queue = multiprocessing.Queue()
-    app._transcript_text_backlog = []
-    app._transcript_typewriter_after_id = None
-    app._transcript_typewriter_buffer = ""
-    app._transcript_typewriter_index = 0
-    app._transcript_typewriter_segment_tail = "\n"
     app.level_queue = queue.Queue(maxsize=32)
     app.capture_thread = None
     app.transcription_process = None
@@ -1345,12 +1088,6 @@ def main(splash_window=None):
         save_meetings(app.meetings)
     app.current_meeting_id = app.meetings[0]["id"] if app.meetings else None
     app._save_meeting_after_id = None
-
-    # Attach pulse helpers to app so module-level start_stop() can call them
-    app._start_transcript_pulse = _start_transcript_pulse
-    app._clear_transcript_pulse = _clear_transcript_pulse
-    app._start_summary_pulse = _start_summary_pulse
-    app._clear_summary_pulse = _clear_summary_pulse
 
     content_frame = ctk.CTkFrame(root, fg_color="transparent")
     content_frame.pack(fill="both", expand=True, padx=UI_PAD, pady=UI_PAD)
@@ -1552,20 +1289,12 @@ def main(splash_window=None):
                 pass
 
     def apply_discreet_chrome():
-        """Refresh pulse, volume meter, start/stop presentation, and capturing status from discreet_mode."""
+        """Refresh recording border, volume meter, start/stop presentation, and capturing status from discreet_mode."""
         discreet = is_discreet(getattr(app, "settings", None))
         running = bool(getattr(app, "running", False))
         _set_volume_meter_visible(volume_meter_visible(getattr(app, "settings", None)))
         show_capture_notice(app, getattr(app, "_capture_notice", None) if running else None, force=True)
-        if discreet or not running:
-            _clear_transcript_pulse(app)
-        elif getattr(app, "_transcript_pulse_id", None) is None:
-            _start_transcript_pulse(app)
-        else:
-            try:
-                _paint_transcript_pulse(app, getattr(app, "_transcript_pulse_phase", 0.0))
-            except Exception:
-                pass
+        _update_transcript_border()
         # Single icon button: Incognito uses plain Start/Stop text (no mic/record glyph).
         if getattr(app, "_uses_icon_capture_btn", False) and getattr(app, "start_btn", None) is not None and getattr(app, "stop_btn", None) is None:
             try:
@@ -1875,13 +1604,6 @@ def main(splash_window=None):
         if messagebox.askyesno("Clear transcript", "Clear the entire transcript? This cannot be undone.", parent=root):
             rec_id = getattr(app, "recording_meeting_id", None)
             shown_id = getattr(app, "current_meeting_id", None)
-            if rec_id and not must_flush_widget_before_leave(
-                recording_meeting_id=rec_id, leaving_meeting_id=shown_id
-            ):
-                # This box is not the recording. Keep that transcript; clear only this one.
-                flush_transcript_typewriter_immediate(app)
-            else:
-                cancel_transcript_typewriter_discard_pending(app)
             app.log.delete("1.0", "end")
             app._transcript_tail = tail_after_clear(
                 shown_meeting_id=shown_id,
@@ -1960,8 +1682,7 @@ def main(splash_window=None):
             manual_notes = ((target_meeting or {}).get("manual_notes") or "").strip()
         app._summary_for_meeting_id = target_meeting_id
         app.summary_generate_btn.configure(state="disabled")
-        app._summary_generating = True
-        _start_summary_pulse(app)
+        _update_summary_border()
         result_holder = []
         def worker():
             model = resolve_model(app.settings, "summary")
@@ -1974,8 +1695,8 @@ def main(splash_window=None):
                 root.after(200, check_done)
                 return
             ok, out = result_holder[0]
-            app._summary_generating = False
-            _clear_summary_pulse(app)
+            app._summary_for_meeting_id = None
+            _update_summary_border()
             app.summary_generate_btn.configure(state="normal")
             if ok:
                 meeting = get_meeting_by_id(app.meetings, target_meeting_id)
@@ -2492,21 +2213,15 @@ def main(splash_window=None):
             return
         leaving_id = getattr(app, "current_meeting_id", None)
         recording_id = getattr(app, "recording_meeting_id", None)
-        # Commit the box we're leaving before swapping it, including typewriter
-        # text that has not been saved yet. Same-meeting reloads (delete of
-        # another row) still flush so the recording transcript is not rewound.
+        # Commit the box we're leaving before swapping it. Same-meeting reloads (delete
+        # of another row) still commit so the recording transcript is not rewound.
         if leaving_id and (
             leaving_id != meeting["id"]
             or must_flush_widget_before_leave(recording_meeting_id=recording_id, leaving_meeting_id=leaving_id)
         ):
-            flush_transcript_typewriter_immediate(app)
             sync_ui_to_current_meeting()
         app._loading_meeting = True
         try:
-            if not recording_id:
-                cancel_transcript_typewriter_discard_pending(app)
-            else:
-                _cancel_transcript_typewriter_timer(app)
             app.current_meeting_id = meeting["id"]
             app.meeting_name_var.set(meeting.get("meeting_name") or "New Meeting")
             app.meeting_date_var.set(_normalize_meeting_date(meeting.get("meeting_date"), fallback=meeting.get("created_at")))
@@ -2527,13 +2242,8 @@ def main(splash_window=None):
             ensure_meeting_has_ai_chat_messages(meeting)
             app._ask_ai_show_messages(meeting.get("ai_chat_messages", []))
             app._ask_ai_update_send_state()
-            if recording_id and getattr(app, "running", False):
-                try:
-                    _paint_transcript_pulse(app, getattr(app, "_transcript_pulse_phase", 0.0))
-                except Exception:
-                    pass
-                if getattr(app, "_transcript_pulse_id", None) is None and pulse_allowed(getattr(app, "settings", None)):
-                    _start_transcript_pulse(app)
+            _update_transcript_border()
+            _update_summary_border()
         finally:
             app._loading_meeting = False
 
@@ -2563,7 +2273,6 @@ def main(splash_window=None):
     def _select_meeting(meeting_id):
         if meeting_id == app.current_meeting_id:
             return
-        flush_transcript_typewriter_immediate(app)
         _do_save_meeting()
         m = get_meeting_by_id(app.meetings, meeting_id)
         if m:
@@ -2571,7 +2280,6 @@ def main(splash_window=None):
         _update_sidebar_selection_highlight()
 
     def _new_meeting():
-        flush_transcript_typewriter_immediate(app)
         _do_save_meeting()
         new_m = create_meeting("New Meeting")
         app.meetings.insert(0, new_m)
@@ -2588,8 +2296,6 @@ def main(splash_window=None):
             and not getattr(app, "_stopping", False)
         ):
             start_stop(app)
-        else:
-            flush_transcript_typewriter_immediate(app)
         _do_save_meeting()
         delete_meeting_by_id(app.meetings, meeting_id)
         if not app.meetings:
@@ -2744,7 +2450,7 @@ def main(splash_window=None):
     # Incognito / discreet capture chrome
     ctk.CTkLabel(
         settings_card,
-        text="Quieter capture chrome for shared spaces: calm start/stop control, no red recording pulse, bland status. Capture still works the same.",
+        text="Quieter capture chrome for shared spaces: calm start/stop control, no red recording outline, bland status. Capture still works the same.",
         font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         text_color="gray",
         wraplength=520,
@@ -3225,11 +2931,7 @@ def main(splash_window=None):
     # Model status and Record button are updated by _startup_check_done after background check (and optional load).
 
     def _on_app_close():
-        """Flush the recording transcript and stop capture before the window goes away."""
-        try:
-            flush_transcript_typewriter_immediate(app)
-        except Exception:
-            pass
+        """Save the recording transcript and stop capture before the window goes away."""
         commit = getattr(app, "commit_shown_meeting", None)
         if callable(commit):
             try:
