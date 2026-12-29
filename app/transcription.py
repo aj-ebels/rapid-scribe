@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,9 @@ INT8_ONLY_FILES = [
     "vocab.txt",
     "nemo128.onnx",
 ]
+# What onnx-asr needs to load the model. It brings its own nemo128.onnx, so an older
+# install without that file still works.
+LOAD_REQUIRED_FILES = [f for f in INT8_ONLY_FILES if f != "nemo128.onnx"]
 
 _CLOSED_HTTP_CLIENT_ERROR = "client has been closed"
 _HUB_CACHE_MISS_ERROR = "cannot find the appropriate snapshot folder"
@@ -348,8 +352,17 @@ def _local_model_entries():
     return out
 
 
+def _is_hub_model_complete(repo_id):
+    """False when an interrupted download left only some of the files a known model needs."""
+    if repo_id not in INT8_ONLY_REPOS:
+        return True
+    from huggingface_hub import try_to_load_from_cache
+
+    return all(isinstance(try_to_load_from_cache(repo_id, f), str) for f in LOAD_REQUIRED_FILES)
+
+
 def _merge_model_entries(hub_models, local_models):
-    out = list(hub_models or [])
+    out = [m for m in hub_models or [] if _is_hub_model_complete(m.get("repo_id"))]
     existing = {m.get("repo_id") for m in out}
     for model in local_models:
         if model["repo_id"] not in existing:
@@ -397,7 +410,6 @@ def list_installed_transcription_models():
             "size_str": _format_size(repo.size_on_disk),
             "revision_hashes": [r.commit_hash for r in repo.revisions],
         })
-    out = _merge_model_entries(out, local_models)
 
     # Write result to cache so the next startup can skip the scan.
     try:
@@ -417,7 +429,7 @@ def list_installed_transcription_models():
         except Exception:
             pass
 
-    return out, None
+    return _merge_model_entries(out, local_models), None
 
 
 def uninstall_transcription_model(repo_id, revision_hashes):
@@ -466,6 +478,14 @@ def _read_chunk(path) -> np.ndarray:
     return data.astype(np.float32) / 32768.0
 
 
+@dataclass(frozen=True)
+class EndOfRecording:
+    """Queued after a recording's last chunk. The worker passes it on, so when it comes out of
+    text_queue every word of that recording has already been delivered."""
+
+    session: int
+
+
 def start_transcription_subprocess(chunk_queue, text_queue, stop_event, model_id=None):
     """
     Start the transcription worker in a separate process to avoid GIL contention with
@@ -505,6 +525,9 @@ def transcription_worker(chunk_queue, text_queue, stop_event, model_id=None):
     while not stop_event.is_set():
         try:
             item = chunk_queue.get(timeout=1.0)
+            if isinstance(item, EndOfRecording):
+                text_queue.put_nowait(item)
+                continue
             if isinstance(item, tuple) and item[0] == "error":
                 diag("transcription_received_error", msg=item[1])
                 text_queue.put_nowait(("[Error] " + item[1] + "\n"))

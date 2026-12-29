@@ -36,7 +36,7 @@ _CHAT_BLACKLIST = (
 )
 
 _REASONING_BLACKLIST = ("-chat-latest", "embedding", "tts", "whisper", "realtime")
-_REASONING_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_REASONING_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 _GPT_VERSION = re.compile(r"^gpt-(\d+(?:\.\d+)?)")
 _SNAPSHOT_DATE = re.compile(r"-\d{4}-\d{2}-\d{2}")

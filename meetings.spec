@@ -17,11 +17,9 @@ datas = [
     (os.path.join(SPEC_DIR, "icon.ico"), "."),
     # Silero VAD model and its license notice (app/speech_detector.py)
     (os.path.join(SPEC_DIR, "app", "models"), "app/models"),
+    # Prompts a new install starts with (app/prompts.py)
+    (os.path.join(SPEC_DIR, "app", "default_prompts.json"), "app"),
 ]
-# Bundle prompts.json if it exists (default prompts for first run)
-prompts_src = os.path.join(SPEC_DIR, "prompts.json")
-if os.path.isfile(prompts_src):
-    datas.append((prompts_src, "."))
 
 # Bundle onnx_asr preprocessors so model load finds them when frozen.
 # The directory copy is recursive: onnx-asr 0.12+ keeps nemo128.onnx in preprocessors/data.

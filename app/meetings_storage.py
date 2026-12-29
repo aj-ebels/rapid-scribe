@@ -5,9 +5,14 @@ Uses same app-data directory as settings/prompts when frozen; project root in de
 import json
 import os
 import sys
+import threading
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
+
+from .diagnostic import write as diag
+
+_save_lock = threading.Lock()  # the UI thread and the background writer both save
 
 _BASE = Path(__file__).resolve().parent.parent
 
@@ -61,18 +66,35 @@ def _normalize_meeting_date(value, fallback=None):
     return _today_iso_date()
 
 
-def load_meetings():
-    """Load meetings from JSON. Returns list of meeting dicts sorted by updated_at descending."""
+def _set_aside_unreadable(path):
+    """Rename an unreadable meetings file so the next save cannot overwrite it. Returns the new path.
+
+    Raises if the rename fails: not starting is better than saving an empty list over the file.
+    """
+    backup = path.with_name(f"meetings.unreadable-{datetime.now():%Y%m%d-%H%M%S}.json")
+    os.replace(path, backup)
+    return backup
+
+
+def load_meetings(on_unreadable=None):
+    """Load meetings from JSON. Returns list of meeting dicts sorted by updated_at descending.
+
+    A file that cannot be read is renamed, not overwritten; on_unreadable gets its new path.
+    """
     path = _get_meetings_path()
     if not path.exists():
         return []
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
-        return []
-    meetings = data.get("meetings", data) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-    if not isinstance(meetings, list):
+        meetings = data.get("meetings") if isinstance(data, dict) else data
+        if not isinstance(meetings, list):
+            raise ValueError("no meetings list in file")
+    except Exception as e:
+        backup = _set_aside_unreadable(path)
+        diag("meetings_file_unreadable", error=str(e), renamed_to=backup.name)
+        if on_unreadable is not None:
+            on_unreadable(backup)
         return []
     # Sort by updated_at desc (most recent first)
     meetings = [m for m in meetings if isinstance(m, dict) and m.get("id")]
@@ -84,11 +106,16 @@ def load_meetings():
 
 
 def save_meetings(meetings):
-    """Persist meetings list to JSON."""
+    """Persist meetings list to JSON. Written to a temp file first, so an interrupted save keeps the old file."""
     path = _get_meetings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"meetings": meetings}, f, indent=2, ensure_ascii=False)
+    tmp = path.with_suffix(".tmp")
+    with _save_lock:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"meetings": meetings}, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
 
 
 def create_meeting(meeting_name="New Meeting"):

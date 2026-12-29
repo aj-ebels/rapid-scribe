@@ -109,3 +109,32 @@ def test_standard_model_falls_back_to_direct_download(monkeypatch):
     assert err is None
     assert len(hub_calls) == 2
     assert direct_calls == [transcription.STANDARD_TRANSCRIPTION_MODEL]
+
+
+def _hub_repo(tmp_path, monkeypatch, files):
+    from huggingface_hub import constants, scan_cache_dir
+
+    repo = tmp_path / "hub" / ("models--" + transcription.STANDARD_TRANSCRIPTION_MODEL.replace("/", "--"))
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    (repo / "blobs").mkdir()
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text("a" * 40)
+    for f in files:
+        (snapshot / f).write_text("x")
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr("huggingface_hub.scan_cache_dir", lambda: scan_cache_dir(tmp_path / "hub"))
+    monkeypatch.setattr(transcription, "_get_model_scan_cache_path", lambda: tmp_path / "scan.json")
+    monkeypatch.setattr(transcription, "_get_app_model_root", lambda: tmp_path / "models")
+    return snapshot
+
+
+def test_partial_download_is_not_reported_as_installed(monkeypatch, tmp_path):
+    snapshot = _hub_repo(tmp_path, monkeypatch, ["config.json"])
+    assert transcription.list_installed_transcription_models() == ([], None)
+    assert transcription.list_installed_transcription_models() == ([], None)  # from the scan cache
+    # An older install has no nemo128.onnx; it still loads, so it still counts.
+    for f in transcription.LOAD_REQUIRED_FILES:
+        (snapshot / f).write_text("x")
+    models, err = transcription.list_installed_transcription_models()
+    assert [m["repo_id"] for m in models] == [transcription.STANDARD_TRANSCRIPTION_MODEL]

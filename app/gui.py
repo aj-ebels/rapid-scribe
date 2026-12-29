@@ -61,6 +61,7 @@ from .transcription import (
     download_transcription_model,
     start_transcription_subprocess,
     run_startup_check_worker,
+    EndOfRecording,
 )
 from .capture import (
     capture_worker,
@@ -71,6 +72,7 @@ from .capture import (
     FRAMES_PER_READ_MEETING,
     MIXER_GAIN_MEETING,
     SAMPLE_RATE,
+    STOP_DRAIN_SEC,
 )
 from .ai_summary import generate_ai_summary, generate_export_name, ask_meeting_ai
 from .export_markdown import build_clipboard_markdown, build_export_body
@@ -116,8 +118,8 @@ TRANSCRIPT_TYPEWRITER_MS = 10
 def _discard_pending_chunks(chunk_queue):
     """Drain chunk_queue and delete the associated temp WAV files.
 
-    Called when recording stops so that unprocessed audio captured just before Stop
-    is not transcribed into the next recording session.
+    Used when a stopped recording's audio can no longer be transcribed, so that it does
+    not end up in the next recording.
     """
     from pathlib import Path as _Path
     import queue as _queue
@@ -356,6 +358,19 @@ def _finish_transcript_typewriter_segment(app):
     _process_transcript_text_backlog(app)
 
 
+def _apply_generated_name(app, meeting_id, name):
+    """Put an AI-generated name on the meeting it was requested for, which may not be on screen any more."""
+    if meeting_id == app.current_meeting_id:
+        app.meeting_name_var.set(name)
+        return
+    meeting = get_meeting_by_id(app.meetings, meeting_id)
+    if meeting is None:
+        return
+    update_meeting_fields(meeting, meeting_name=name)
+    _queue_meetings_save(app)
+    app.refresh_sidebar_meetings_list()
+
+
 def _tick_transcript_typewriter(app):
     app._transcript_typewriter_after_id = None
     buf = getattr(app, "_transcript_typewriter_buffer", "")
@@ -434,6 +449,8 @@ def poll_text_queue(app, generation=None):
     except queue.Empty:
         pass
 
+    all_text_in = any(isinstance(i, EndOfRecording) and i.session == generation for i in items)
+    items = [i for i in items if not isinstance(i, EndOfRecording)]
     if items:
         app._transcript_text_backlog.extend(items)
         _process_transcript_text_backlog(app)
@@ -442,13 +459,20 @@ def poll_text_queue(app, generation=None):
         app.schedule_save_meeting()
     # Drain live level updates and show latest
     if getattr(app, "level_queue", None) is not None:
-        level = 0.0
+        level = None
         try:
             while True:
                 level = app.level_queue.get_nowait()
         except queue.Empty:
             pass
-        if getattr(app, "volume_bar", None) is not None and getattr(app, "_volume_meter_shown", True):
+        # This poll runs more often than audio blocks arrive, so an empty queue is normal.
+        # Only a longer gap means the audio stopped.
+        now = time.monotonic()
+        if level is not None:
+            app._level_at = now
+        elif now - getattr(app, "_level_at", 0.0) > LEVEL_STALE_SEC:
+            level = 0.0
+        if level is not None and getattr(app, "volume_bar", None) is not None and getattr(app, "_volume_meter_shown", True):
             try:
                 # Noise-aware meter mapping: avoid showing a "hot" bar on quiet background noise.
                 floor = 0.003
@@ -460,9 +484,13 @@ def poll_text_queue(app, generation=None):
                 pass
     if app.running:
         update_capture_notice(app)
-        gen = getattr(app, "_poll_generation", None)
-        app.root.after(50, lambda g=gen: poll_text_queue(app, g))
+        app.root.after(50, lambda g=generation: poll_text_queue(app, g))
+    elif getattr(app, "_stopping", False) and not all_text_in and not _stop_wait_over(app):
+        show_capture_notice(app, None)
+        app.root.after(50, lambda g=generation: poll_text_queue(app, g))
     else:
+        if getattr(app, "_stopping", False):
+            _finish_stop(app, all_text_in)
         show_capture_notice(app, None)
         # Last poll of this recording. Drop the binding so a later switch
         # cannot keep routing text at a meeting the user has stopped.
@@ -474,6 +502,42 @@ def poll_text_queue(app, generation=None):
                 pass
 
 
+def _stop_wait_over(app):
+    """After Stop: True when the rest of the text cannot be expected any more."""
+    if time.monotonic() > app._stop_deadline:
+        return True
+    proc = getattr(app, "transcription_process", None)
+    if proc is not None and proc.is_alive():
+        return False
+    # Nobody is reading the queue. Empty it so a last chunk waiting for room can finish.
+    _discard_pending_chunks(app.chunk_queue)
+    return app._stop_captured
+
+
+def _finish_stop(app, all_text_in):
+    """Capture has ended and its text has been delivered (or given up on): save it, re-enable Record."""
+    if not all_text_in:
+        diag("stop_text_incomplete")
+        _discard_pending_chunks(app.chunk_queue)
+    flush_transcript_typewriter_immediate(app)
+    commit = getattr(app, "commit_shown_meeting", None)
+    if callable(commit):
+        try:
+            commit()
+        except Exception:
+            pass
+    app._stopping = False
+    app.start_btn.configure(state="normal")
+    if getattr(app, "stop_btn", None) is not None:
+        app.stop_btn.configure(state="disabled")
+    app.status_var.set("Stopped")
+    _safe_apply_discreet_chrome(app)
+    mid = app._stop_summary_meeting_id
+    if mid and get_meeting_by_id(app.meetings, mid):
+        app.root.after(200, lambda: app._do_ai_summary(mid))
+
+
+LEVEL_STALE_SEC = 0.5
 CAPTURE_NOTICE_POLL_SEC = 0.5
 CAPTURE_NOTICE_COLORS = {
     NOTICE_WARN: {"bg": ("#FFF4E5", "#3A2A10"), "fg": ("#7A4A00", "#F5C97A")},
@@ -662,6 +726,8 @@ def start_stop(app):
         app.running = False
         app.stop_event.set()
         app._stopping = True
+        app._stop_captured = False
+        app._stop_deadline = time.monotonic() + STOP_DRAIN_SEC
         summary_meeting_id = getattr(app, "recording_meeting_id", None) or getattr(app, "current_meeting_id", None)
         flush_transcript_typewriter_immediate(app)
         commit = getattr(app, "commit_shown_meeting", None)
@@ -682,8 +748,8 @@ def start_stop(app):
         # Intentionally do NOT clear app.transcription_process — it stays alive between
         # recordings so the model stays loaded (no cold-start on next Record).
 
+        app.start_btn.configure(state="disabled")
         if getattr(app, "stop_btn", None) is not None:
-            app.start_btn.configure(state="disabled")
             app.stop_btn.configure(state="disabled")
         _clear = getattr(app, "_clear_transcript_pulse", None)
         if _clear is not None:
@@ -697,6 +763,12 @@ def start_stop(app):
             and getattr(app, "_do_ai_summary", None)
             and summary_meeting_id
         )
+        app._stop_summary_meeting_id = summary_meeting_id if should_auto_summary else None
+        session = app._poll_generation
+        deadline = app._stop_deadline
+
+        def _left():
+            return max(0.1, deadline - time.monotonic())
 
         def _shutdown_worker():
             if mixer is not None:
@@ -706,38 +778,31 @@ def start_stop(app):
                     diag("mixer_stop_failed", error=str(e))
             if recorder is not None:
                 try:
+                    # The last chunk holds the final words, so wait for room in the queue.
+                    recorder.on_chunk_ready = lambda path, rms: meeting_chunk_ready(app, path, rms, wait_sec=_left())
                     recorder.flush()
                 except Exception as e:
                     diag("recorder_flush_failed", error=str(e))
             for t in capture_threads:
                 try:
                     if t and t.is_alive():
-                        t.join(timeout=2.0)
+                        t.join(timeout=_left())
                 except Exception:
                     pass
-            # Discard any audio chunks that were queued but not yet transcribed.
-            # We wait until capture threads have exited so no new chunks can arrive after we drain.
-            _discard_pending_chunks(app.chunk_queue)
-            # Transcription subprocess is intentionally kept alive between recordings (model stays loaded).
-            # It will idle on an empty queue. transcription_stop_event signals final shutdown.
-
-            def _finish_stop_ui():
-                app._stopping = False
-                if getattr(app, "stop_btn", None) is not None:
-                    app.start_btn.configure(state="normal")
-                    app.stop_btn.configure(state="disabled")
-                app.status_var.set("Stopped")
-                _safe_apply_discreet_chrome(app)
-                if should_auto_summary:
-                    app.root.after(200, lambda mid=summary_meeting_id: app._do_ai_summary(mid))
-
-            app.root.after(0, _finish_stop_ui)
+            # Capture has ended, so this lands behind the last chunk. poll_text_queue finishes the
+            # stop when the worker hands it back. The worker itself stays alive between recordings
+            # (model stays loaded); transcription_stop_event signals final shutdown.
+            try:
+                app.chunk_queue.put(EndOfRecording(session), timeout=_left())
+            except queue.Full:
+                pass  # poll_text_queue gives up at the deadline
+            app._stop_captured = True
 
         threading.Thread(target=_shutdown_worker, daemon=True).start()
         return
     app.stop_event.clear()
-    # Discard any stale transcription results that the subprocess produced from chunks that
-    # were already in-flight when the previous session stopped.
+    # Normally both are empty. If the last Stop gave up waiting, drop what it left behind.
+    _discard_pending_chunks(app.chunk_queue)
     _discard_pending_text(app.text_queue)
     # Sync _transcript_tail with the actual log content so the first new chunk gets the right prefix.
     try:
@@ -1316,7 +1381,14 @@ def main(splash_window=None):
     app._save_meetings_thread.start()
 
     # Meeting instances: load list, ensure at least one, select first
-    app.meetings = load_meetings()
+    def _warn_meetings_unreadable(backup):
+        root.after(500, lambda: messagebox.showwarning(
+            "Meetings could not be read",
+            "Your saved meetings file is damaged, so the app started with an empty list.\n\n"
+            f"The damaged file was kept and was not changed:\n{backup}",
+            parent=root,
+        ))
+    app.meetings = load_meetings(on_unreadable=_warn_meetings_unreadable)
     new_one = ensure_at_least_one_meeting(app.meetings)
     if new_one is not None:
         save_meetings(app.meetings)
@@ -1753,6 +1825,7 @@ def main(splash_window=None):
         summary = app.summary_text.get("1.0", "end").strip()
         if not summary:
             return
+        target_meeting_id = app.current_meeting_id
         app.generate_name_btn.configure(state="disabled")
         result_holder = []
         def worker():
@@ -1768,7 +1841,7 @@ def main(splash_window=None):
             if name_ok and name_result:
                 safe = "".join(c if c.isalnum() or c in " ._-" else "-" for c in name_result)
                 safe = safe.strip() or name_result
-                app.meeting_name_var.set(safe)
+                _apply_generated_name(app, target_meeting_id, safe)
             elif not name_ok:
                 messagebox.showerror("Generate name failed", name_result, parent=root)
         threading.Thread(target=worker, daemon=True).start()
@@ -2252,7 +2325,8 @@ def main(splash_window=None):
             if ok:
                 append_ai_chat_message(meeting, "assistant", out)
                 save_meetings(app.meetings)
-                _ask_ai_show_messages(meeting["ai_chat_messages"])
+                if app.current_meeting_id == meeting["id"]:
+                    _ask_ai_show_messages(meeting["ai_chat_messages"])
             else:
                 messagebox.showerror("Ask AI failed", out, parent=root)
         threading.Thread(target=worker, daemon=True).start()
@@ -2641,7 +2715,9 @@ def main(splash_window=None):
         for m in app.meetings:
             mid = m.get("id")
             name, date_str = _sidebar_display_name_and_date(m)
-            row = ctk.CTkFrame(app.meetings_scroll, fg_color=COLORS["prompt_item_bg"], corner_radius=6, cursor="hand2")
+            # Without a height, rows start at CTkFrame's 200 px. Enough of them exceed X11's
+            # 32767 px limit and crash the app on Linux before they shrink to fit.
+            row = ctk.CTkFrame(app.meetings_scroll, height=64, fg_color=COLORS["prompt_item_bg"], corner_radius=6, cursor="hand2")
             row.pack(fill="x", pady=2)
             row.grid_columnconfigure(0, weight=1, minsize=0)
             row.grid_columnconfigure(1, weight=0, minsize=32)

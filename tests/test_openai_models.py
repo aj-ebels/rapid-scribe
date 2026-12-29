@@ -77,6 +77,7 @@ def test_apply_auto_upgrade_updates_implicit_only():
 
 def test_supports_reasoning_effort():
     assert openai_models.supports_reasoning_effort("gpt-5.2") is True
+    assert openai_models.supports_reasoning_effort("gpt-6.1-sol") is True
     assert openai_models.supports_reasoning_effort("gpt-4o") is False
     assert openai_models.supports_reasoning_effort("gpt-5-chat-latest") is False
 
