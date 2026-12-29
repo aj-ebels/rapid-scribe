@@ -8,25 +8,17 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from .paths import app_data_dir
+
 # Rotate diagnostic.log so a long webinar cannot grow it without bound (field log was 16 MB).
 _MAX_BYTES = 5 * 1024 * 1024
 _BACKUPS = 3
 _ready = False
 
 
-def _get_log_path():
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-    elif sys.platform == "darwin":
-        base = str(Path.home() / "Library" / "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "Meetings" / "diagnostic.log"
-
-
 def log_file_path() -> Path:
     """Path to diagnostic.log (whether file logging is active)."""
-    return _get_log_path()
+    return app_data_dir() / "diagnostic.log"
 
 
 def chunk_id(path) -> str:
@@ -102,7 +94,7 @@ def write(*parts, **kwargs):
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         extra = " ".join(f"{k}={v!r}" for k, v in kwargs.items()) if kwargs else ""
         line = " ".join(str(p) for p in parts) + (" " + extra if extra else "") + "\n"
-        path = _get_log_path()
+        path = log_file_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             rotate_log(path)

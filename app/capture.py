@@ -10,6 +10,7 @@ import uuid
 import numpy as np
 
 from .diagnostic import chunk_id, write as diag
+from .audio_buffers import rms_level
 from .audio_leveler import AudioLeveler, build_leveler_config
 from .speech_detector import DIGITAL_SILENCE_RMS, PauseSplitter
 from . import dev_config
@@ -27,14 +28,6 @@ FRAMES_PER_READ_MEETING = 4096
 MIXER_GAIN_MEETING = 0.7
 # After Stop, how long to wait for the audio already recorded to be transcribed.
 STOP_DRAIN_SEC = 60.0
-
-
-def _rms32(chunk: np.ndarray) -> float:
-    """Fast RMS for float32 buffers."""
-    if chunk is None or chunk.size == 0:
-        return 0.0
-    buf = np.asarray(chunk, dtype=np.float32)
-    return float(np.sqrt(np.mean(buf * buf)))
 
 
 def _queue_chunk(chunk_queue, stop_event, wav_path, rms):
@@ -81,7 +74,7 @@ def capture_worker(device_index, chunk_queue, stop_event, leveler_settings=None)
         if not buf or buf_frames == 0:
             return
         audio = np.concatenate(buf).astype(np.float32)
-        rms = _rms32(audio)
+        rms = rms_level(audio)
         if rms < DIGITAL_SILENCE_RMS:
             return
         audio_int16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
@@ -161,7 +154,7 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
 
     def _emit(mono: np.ndarray):
         mono = np.clip(mono.astype(np.float32), -1.0, 1.0)
-        rms = _rms32(mono)
+        rms = rms_level(mono)
         if rms < DIGITAL_SILENCE_RMS:
             return
         chunk_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
@@ -188,7 +181,7 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
         pending = np.concatenate([pending, mono_native])
         if level_queue is not None and mono_native.size:
             try:
-                level_queue.put_nowait(_rms32(mono_native))
+                level_queue.put_nowait(rms_level(mono_native))
             except queue.Full:
                 pass
         while len(pending) >= native_batch and not stop_event.is_set():

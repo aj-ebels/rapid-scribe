@@ -5,40 +5,20 @@ AI prompt templates: JSON storage, CRUD, placeholder for transcript insertion.
 Either way, app/default_prompts.json is copied there on first run.
 """
 import json
-import os
-import sys
 import uuid
-from pathlib import Path
 
-# Project root (parent of app/) for prompts.json in dev
-_BASE = Path(__file__).resolve().parent.parent
+from .paths import bundle_dir, user_files_dir
+
 TRANSCRIPT_PLACEHOLDER = "{{transcript}}"
 MANUAL_NOTES_PLACEHOLDER = "{{manual_notes}}"
 
 
-def _get_app_data_dir():
-    """Same as api_key_storage: per-user app data directory."""
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-    elif sys.platform == "darwin":
-        base = str(Path.home() / "Library" / "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "Meetings"
-
-
 def _get_user_prompts_path():
-    """Path to the writable prompts file. In dev = project prompts.json; when frozen = app data."""
-    if getattr(sys, "frozen", False):
-        return _get_app_data_dir() / "prompts.json"
-    return _BASE / "prompts.json"
+    return user_files_dir() / "prompts.json"
 
 
 def _get_bundled_prompts_path():
-    """Path to the shipped default prompts. When frozen, bundle is under _MEIPASS (_internal)."""
-    if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "app" / "default_prompts.json"
-    return Path(__file__).resolve().parent / "default_prompts.json"
+    return bundle_dir() / "app" / "default_prompts.json"
 
 
 def load_prompts():

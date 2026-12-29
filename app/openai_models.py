@@ -2,11 +2,10 @@
 OpenAI model list: fetch, filter, cache, recommended list, and per-feature resolution.
 """
 import json
-import os
 import re
-import sys
 import time
-from pathlib import Path
+
+from .paths import app_data_dir
 
 FALLBACK_MODEL = "gpt-5.2"
 RECOMMENDED_COUNT = 5
@@ -50,18 +49,8 @@ _FEATURE_KEYS = {
 }
 
 
-def _get_app_data_dir():
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-    elif sys.platform == "darwin":
-        base = str(Path.home() / "Library" / "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "Meetings"
-
-
 def get_cache_path():
-    return _get_app_data_dir() / "openai_models_cache.json"
+    return app_data_dir() / "openai_models_cache.json"
 
 
 def is_chat_model(model_id):

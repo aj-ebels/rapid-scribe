@@ -299,7 +299,7 @@ def test_dropped_chunk_is_logged_and_deleted(monkeypatch, tmp_path):
 def test_start_line_says_which_version_wrote_the_log(monkeypatch, tmp_path):
     log_path = tmp_path / "diagnostic.log"
     monkeypatch.setenv("MEETINGS_DEBUG", "1")
-    monkeypatch.setattr(diagnostic, "_get_log_path", lambda: log_path)
+    monkeypatch.setattr(diagnostic, "log_file_path", lambda: log_path)
     monkeypatch.setattr(diagnostic, "_ready", False)
     diagnostic.init()
     line = log_path.read_text(encoding="utf-8")

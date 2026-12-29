@@ -4,32 +4,14 @@ Uses same app-data directory as settings/prompts when frozen; project root in de
 """
 import json
 import os
-import sys
 import uuid
 from datetime import date, datetime, timezone
-from pathlib import Path
 
 from .diagnostic import write as diag
-
-_BASE = Path(__file__).resolve().parent.parent
-
-
-def _get_app_data_dir():
-    """Per-user app data directory (same as prompts/settings)."""
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-    elif sys.platform == "darwin":
-        base = str(Path.home() / "Library" / "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "Meetings"
-
+from .paths import user_files_dir
 
 def _get_meetings_path():
-    """Path to meetings.json."""
-    if getattr(sys, "frozen", False):
-        return _get_app_data_dir() / "meetings.json"
-    return _BASE / "meetings.json"
+    return user_files_dir() / "meetings.json"
 
 
 def _now_iso():
@@ -40,7 +22,7 @@ def _today_iso_date():
     return date.today().isoformat()
 
 
-def _normalize_meeting_date(value, fallback=None):
+def normalize_meeting_date(value, fallback=None):
     """Return YYYY-MM-DD when value looks like a date/timestamp; else fallback/today."""
     if isinstance(value, str):
         v = value.strip()
@@ -96,7 +78,7 @@ def load_meetings(on_unreadable=None):
     meetings = [m for m in meetings if isinstance(m, dict) and m.get("id")]
     for m in meetings:
         # Backfill meeting_date for older records; prefer created_at's calendar date.
-        m["meeting_date"] = _normalize_meeting_date(m.get("meeting_date"), fallback=m.get("created_at"))
+        m["meeting_date"] = normalize_meeting_date(m.get("meeting_date"), fallback=m.get("created_at"))
     sort_meetings(meetings)
     return meetings
 
