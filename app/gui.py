@@ -89,6 +89,7 @@ from .error_report import install_error_reporting, open_problem_report
 from .meetings_storage import (
     load_meetings,
     save_meetings,
+    sort_meetings,
     create_meeting,
     get_meeting_by_id,
     update_meeting_fields,
@@ -169,58 +170,26 @@ def _discard_pending_text(text_queue):
         diag("text_queue_drained", discarded=discarded)
 
 
-def _drain_meetings_save_queue(app):
-    """Drop queued snapshots. Return True if a writer-stop sentinel was waiting."""
-    save_q = getattr(app, "_save_meetings_queue", None)
-    if save_q is None:
-        return False
-    saw_stop = False
-    try:
-        while True:
-            item = save_q.get_nowait()
-            if item is None:
-                saw_stop = True
-    except queue.Empty:
-        pass
-    return saw_stop
-
-
 def _queue_meetings_save(app):
-    """Queue the latest snapshot. Older snapshots in the queue are dropped."""
-    save_q = getattr(app, "_save_meetings_queue", None)
-    meetings = getattr(app, "meetings", None)
-    if save_q is None or meetings is None:
-        return
-    saw_stop = _drain_meetings_save_queue(app)
-    try:
-        save_q.put_nowait(copy.deepcopy(meetings))
-    except queue.Full:
-        pass
-    if saw_stop:
-        try:
-            save_q.put_nowait(None)
-        except queue.Full:
-            pass
+    """Save the meetings. Every save goes through here, so only the writer thread touches the file."""
+    sort_meetings(app.meetings)
+    app._save_meetings_queue.put(copy.deepcopy(app.meetings))
 
 
-def _publish_meetings_now(app):
-    """Write the current meeting list and drop older queued snapshots.
-
-    Stop, delete, and new-meeting all queue a snapshot and then change the
-    list again. A stale snapshot must not be the last write.
-    """
-    meetings = getattr(app, "meetings", None)
-    if meetings is None:
-        return
-    _drain_meetings_save_queue(app)
-    final = copy.deepcopy(meetings)
-    save_meetings(final)
-    save_q = getattr(app, "_save_meetings_queue", None)
-    if save_q is not None:
-        try:
-            save_q.put_nowait(final)
-        except queue.Full:
-            pass
+def _meetings_writer(save_q):
+    """Write queued snapshots until None arrives. When several are waiting, only the newest is written."""
+    stop = False
+    while not stop:
+        waiting = [save_q.get()]
+        while not save_q.empty():
+            waiting.append(save_q.get())
+        stop = None in waiting
+        snapshots = [w for w in waiting if w is not None]
+        if snapshots:
+            try:
+                save_meetings(snapshots[-1])
+            except Exception as e:
+                diag("meetings_save_failed", error=str(e))
 
 
 def _transcript_widget_text(app):
@@ -250,10 +219,6 @@ def _set_recording_transcript(app, transcript, tail):
         return
     update_meeting_fields(meeting, transcript=transcript)
     app._transcript_tail = tail
-    try:
-        app.meetings.sort(key=lambda m: m.get("updated_at") or m.get("created_at") or "", reverse=True)
-    except Exception:
-        pass
     _queue_meetings_save(app)
 
 
@@ -1020,18 +985,8 @@ def main(splash_window=None):
                 "loopback_value": "System Default",
             }
     threading.Thread(target=_load_devices_worker, daemon=True).start()
-    # Background save: main thread never blocks on file I/O; worker writes a copy of meetings.
     app._save_meetings_queue = queue.Queue()
-    def _save_meetings_worker():
-        while True:
-            try:
-                meetings = app._save_meetings_queue.get()
-                if meetings is None:
-                    break
-                save_meetings(meetings)
-            except Exception:
-                pass
-    app._save_meetings_thread = threading.Thread(target=_save_meetings_worker, daemon=True)
+    app._save_meetings_thread = threading.Thread(target=_meetings_writer, args=(app._save_meetings_queue,), daemon=True)
     app._save_meetings_thread.start()
 
     # Meeting instances: load list, ensure at least one, select first
@@ -1045,7 +1000,7 @@ def main(splash_window=None):
     app.meetings = load_meetings(on_unreadable=_warn_meetings_unreadable)
     new_one = ensure_at_least_one_meeting(app.meetings)
     if new_one is not None:
-        save_meetings(app.meetings)
+        _queue_meetings_save(app)
     app.current_meeting_id = app.meetings[0]["id"] if app.meetings else None
     app._save_meeting_after_id = None
 
@@ -1560,8 +1515,7 @@ def main(splash_window=None):
                 meeting = get_meeting_by_id(app.meetings, target_meeting_id)
                 if meeting:
                     update_meeting_fields(meeting, ai_summary=out)
-                    app.meetings.sort(key=lambda m: m.get("updated_at") or m.get("created_at") or "", reverse=True)
-                    save_meetings(app.meetings)
+                    _queue_meetings_save(app)
                 if app.current_meeting_id == target_meeting_id:
                     app.summary_text.delete("1.0", "end")
                     app.summary_text.insert("1.0", out)
@@ -1733,7 +1687,7 @@ def main(splash_window=None):
         if not messagebox.askyesno("Clear chat", "Clear all messages in this chat? This cannot be undone.", parent=root):
             return
         clear_ai_chat_messages(meeting)
-        save_meetings(app.meetings)
+        _queue_meetings_save(app)
         _ask_ai_show_messages([])
         app._ask_ai_update_send_state()
 
@@ -1771,7 +1725,7 @@ def main(splash_window=None):
         ensure_meeting_has_ai_chat_messages(meeting)
         app.ask_ai_input.delete("1.0", "end")
         append_ai_chat_message(meeting, "user", user_text)
-        save_meetings(app.meetings)
+        _queue_meetings_save(app)
         messages_so_far = list(meeting["ai_chat_messages"])
         _ask_ai_show_messages(messages_so_far)
         app.ask_ai_send_btn.configure(state="disabled")
@@ -1800,7 +1754,7 @@ def main(splash_window=None):
             app.ask_ai_send_btn.configure(state="normal" if (_ask_ai_meeting_has_content() and _ask_ai_input_has_text()) else "disabled")
             if ok:
                 append_ai_chat_message(meeting, "assistant", out)
-                save_meetings(app.meetings)
+                _queue_meetings_save(app)
                 if app.current_meeting_id == meeting["id"]:
                     _ask_ai_show_messages(meeting["ai_chat_messages"])
             else:
@@ -1932,13 +1886,7 @@ def main(splash_window=None):
             fallback=meeting.get("created_at"),
         )
         new_notes = app.manual_notes.get("1.0", "end").strip()
-        if getattr(app, "recording_meeting_id", None) == mid:
-            try:
-                new_transcript = app.log.get("1.0", "end-1c")
-            except Exception:
-                new_transcript = app.log.get("1.0", "end").strip()
-        else:
-            new_transcript = app.log.get("1.0", "end").strip()
+        new_transcript = app.log.get("1.0", "end-1c")
         new_summary = app.summary_text.get("1.0", "end").strip()
         if (
             meeting.get("meeting_name") == new_name
@@ -1956,8 +1904,6 @@ def main(splash_window=None):
             transcript=new_transcript,
             ai_summary=new_summary,
         )
-        app.meetings.sort(key=lambda m: m.get("updated_at") or m.get("created_at") or "", reverse=True)
-        # Write to disk in background so main thread never blocks on file I/O.
         _queue_meetings_save(app)
 
     def _do_save_meeting():
@@ -2055,19 +2001,14 @@ def main(splash_window=None):
         date_str = f"Updated {updated_str}" if updated_str else ""
         return name, date_str
 
+    sidebar_rows = {}  # meeting id -> its widgets, and what they show now
+
     def _update_sidebar_selection_highlight():
-        """Update only the selection border on sidebar rows (no rebuild)."""
-        cache = getattr(app, "_sidebar_row_cache", None)
-        if not cache:
-            return
-        # Use frame bg for non-current so border is invisible when width=0
-        no_border_color = COLORS["prompt_item_bg"]
-        for mid, data in cache.items():
-            is_current = mid == app.current_meeting_id
-            data["row"].configure(
-                border_width=2 if is_current else 0,
-                border_color=COLORS["primary_fg"] if is_current else no_border_color,
-            )
+        for mid, row in sidebar_rows.items():
+            selected = mid == app.current_meeting_id
+            if row["selected"] != selected:
+                row["selected"] = selected
+                row["frame"].configure(border_width=2 if selected else 0)
 
     def _select_meeting(meeting_id):
         if meeting_id == app.current_meeting_id:
@@ -2082,7 +2023,7 @@ def main(splash_window=None):
         _do_save_meeting()
         new_m = create_meeting("New Meeting")
         app.meetings.insert(0, new_m)
-        _publish_meetings_now(app)
+        _queue_meetings_save(app)
         load_meeting_to_ui(new_m)
         app.refresh_sidebar_meetings_list()
 
@@ -2099,59 +2040,49 @@ def main(splash_window=None):
         delete_meeting_by_id(app.meetings, meeting_id)
         if not app.meetings:
             ensure_at_least_one_meeting(app.meetings)
-        _publish_meetings_now(app)
+        _queue_meetings_save(app)
         next_m = app.meetings[0] if app.meetings else None
         if next_m:
             load_meeting_to_ui(next_m)
         app.refresh_sidebar_meetings_list()
 
-    def refresh_sidebar_meetings_list(force_full=False):
-        current_ids = [m.get("id") for m in app.meetings]
-        cache = getattr(app, "_sidebar_row_cache", None)
-        last_ids = getattr(app, "_sidebar_last_ids", [])
-        # In-place update when same set of meetings (avoids full rebuild when only order/content changed, e.g. after auto-save)
-        if not force_full and cache is not None and set(last_ids) == set(current_ids):
-            for mid, data in cache.items():
-                m = get_meeting_by_id(app.meetings, mid)
-                if m:
-                    name, date_str = _sidebar_display_name_and_date(m)
-                    data["name_lbl"].configure(text=name)
-                    data["date_lbl"].configure(text=date_str)
-            _update_sidebar_selection_highlight()
-            return
-        # Full rebuild when list changed or first load
-        for w in app.meetings_scroll.winfo_children():
-            w.destroy()
-        app._sidebar_row_cache = {}
-        app._sidebar_last_ids = current_ids
-        for m in app.meetings:
-            mid = m.get("id")
-            name, date_str = _sidebar_display_name_and_date(m)
-            # Without a height, rows start at CTkFrame's 200 px. Enough of them exceed X11's
-            # 32767 px limit and crash the app on Linux before they shrink to fit.
-            row = ctk.CTkFrame(app.meetings_scroll, height=64, fg_color=COLORS["prompt_item_bg"], corner_radius=6, cursor="hand2")
-            row.pack(fill="x", pady=2)
-            row.grid_columnconfigure(0, weight=1, minsize=0)
-            row.grid_columnconfigure(1, weight=0, minsize=32)
-            row.grid_rowconfigure(0, weight=0)
-            row.grid_rowconfigure(1, weight=0)
-            is_current = mid == app.current_meeting_id
-            if is_current:
-                row.configure(border_width=2, border_color=COLORS["primary_fg"])
-            lbl = ctk.CTkLabel(row, text=name, anchor="w")
-            lbl.grid(row=0, column=0, sticky="ew", padx=(UI_PAD, 4), pady=(4, 0))
-            date_lbl = ctk.CTkLabel(row, text=date_str, font=tiny_font, anchor="w", text_color="gray")
-            date_lbl.grid(row=1, column=0, sticky="ew", padx=(UI_PAD, 4), pady=(0, 4))
-            del_btn = ctk.CTkButton(row, text="\u2715", width=28, height=28, font=tiny_font, corner_radius=4, fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"])
-            del_btn.grid(row=0, column=1, rowspan=2, padx=(0, 4), pady=4)
-            del_btn.configure(command=lambda mid=mid: _delete_meeting(mid))
-            row.bind("<Button-1>", lambda e, mid=mid: _select_meeting(mid))
-            lbl.bind("<Button-1>", lambda e, mid=mid: _select_meeting(mid))
-            date_lbl.bind("<Button-1>", lambda e, mid=mid: _select_meeting(mid))
-            app._sidebar_row_cache[mid] = {"row": row, "name_lbl": lbl, "date_lbl": date_lbl}
-        app.new_meeting_btn.configure(command=_new_meeting)
+    def _add_sidebar_row(mid):
+        # Without a height, rows start at CTkFrame's 200 px. Enough of them exceed X11's
+        # 32767 px limit and crash the app on Linux before they shrink to fit.
+        frame = ctk.CTkFrame(app.meetings_scroll, height=64, fg_color=COLORS["prompt_item_bg"], border_color=COLORS["primary_fg"], corner_radius=6, cursor="hand2")
+        frame.grid_columnconfigure(0, weight=1)
+        name_lbl = ctk.CTkLabel(frame, text="", anchor="w")
+        name_lbl.grid(row=0, column=0, sticky="ew", padx=(UI_PAD, 4), pady=(4, 0))
+        date_lbl = ctk.CTkLabel(frame, text="", font=tiny_font, anchor="w", text_color="gray")
+        date_lbl.grid(row=1, column=0, sticky="ew", padx=(UI_PAD, 4), pady=(0, 4))
+        ctk.CTkButton(
+            frame, text="\u2715", width=28, height=28, font=tiny_font, corner_radius=4,
+            fg_color=COLORS["danger_fg"], hover_color=COLORS["danger_hover"], command=lambda: _delete_meeting(mid),
+        ).grid(row=0, column=1, rowspan=2, padx=(0, 4), pady=4)
+        for widget in (frame, name_lbl, date_lbl):
+            widget.bind("<Button-1>", lambda _e: _select_meeting(mid))
+        return {"frame": frame, "name_lbl": name_lbl, "date_lbl": date_lbl, "text": None, "position": None, "selected": False}
+
+    def refresh_sidebar_meetings_list():
+        """Make the sidebar match app.meetings. Only what changed is touched."""
+        for mid in sidebar_rows.keys() - {m["id"] for m in app.meetings}:
+            sidebar_rows.pop(mid)["frame"].destroy()
+        for position, m in enumerate(app.meetings):
+            if m["id"] not in sidebar_rows:
+                sidebar_rows[m["id"]] = _add_sidebar_row(m["id"])
+            row = sidebar_rows[m["id"]]
+            text = _sidebar_display_name_and_date(m)
+            if row["text"] != text:
+                row["text"] = text
+                row["name_lbl"].configure(text=text[0])
+                row["date_lbl"].configure(text=text[1])
+            if row["position"] != position:
+                row["position"] = position
+                row["frame"].grid(row=position, column=0, sticky="ew", pady=2)
         _update_sidebar_selection_highlight()
 
+    app.meetings_scroll.grid_columnconfigure(0, weight=1)
+    app.new_meeting_btn.configure(command=_new_meeting)
     app.refresh_sidebar_meetings_list = refresh_sidebar_meetings_list
     refresh_sidebar_meetings_list()
     load_meeting_to_ui(get_meeting_by_id(app.meetings, app.current_meeting_id))
@@ -2616,11 +2547,18 @@ def main(splash_window=None):
     ).pack(anchor="w", pady=(0, 6))
     app.input_sensitivity_var = ctk.DoubleVar(value=max(0.5, min(3.0, float(app.settings.get("input_sensitivity", 1.0)))))
     app.input_sensitivity_label_var = ctk.StringVar(value="")
+    app._save_sensitivity_after_id = None
+    def _on_sensitivity_change(_value=None):
+        app.settings["input_sensitivity"] = round(app.input_sensitivity_var.get(), 2)
+        _render_input_sensitivity_label()
+        if app._save_sensitivity_after_id is not None:
+            root.after_cancel(app._save_sensitivity_after_id)
+        app._save_sensitivity_after_id = root.after(500, lambda: save_settings(app.settings))  # once it stops moving
     def _render_input_sensitivity_label():
         app.input_sensitivity_label_var.set(f"Input sensitivity: {int(round(app.input_sensitivity_var.get() * 100))}%")
     _render_input_sensitivity_label()
     ctk.CTkLabel(settings_card, textvariable=app.input_sensitivity_label_var).pack(anchor="w")
-    app.input_sensitivity_slider = ctk.CTkSlider(settings_card, from_=0.5, to=3.0, number_of_steps=50, variable=app.input_sensitivity_var, width=280)
+    app.input_sensitivity_slider = ctk.CTkSlider(settings_card, from_=0.5, to=3.0, number_of_steps=50, variable=app.input_sensitivity_var, width=280, command=_on_sensitivity_change)
     app.input_sensitivity_slider.pack(anchor="w", pady=(0, UI_PAD_LG))
 
     ctk.CTkLabel(settings_card, text="Capture mode", font=header_font).pack(anchor="w", pady=(0, 4))
@@ -2697,44 +2635,24 @@ def main(splash_window=None):
                 loopback_idx = int(loopback_val.split(":")[0].strip())
             except ValueError:
                 pass
-        _render_input_sensitivity_label()
         app.settings = {
             **app.settings,
             "audio_mode": mode,
             "meeting_mic_device": meeting_idx,
             "loopback_device_index": loopback_idx,
-            "input_sensitivity": max(0.5, min(3.0, float(app.input_sensitivity_var.get()))),
         }
         save_settings(app.settings)
 
-    app.input_sensitivity_slider.configure(command=lambda _v: _apply_settings(app))
-
     def _on_app_close():
         """Save the recording transcript and stop capture before the window goes away."""
-        commit = getattr(app, "commit_shown_meeting", None)
-        if callable(commit):
-            try:
-                commit()
-            except Exception:
-                pass
         try:
-            # Drop stale snapshots already queued, then write the final list
-            # and stop the writer so it cannot overwrite that write.
-            save_q = getattr(app, "_save_meetings_queue", None)
-            if save_q is not None:
-                _drain_meetings_save_queue(app)
-                save_q.put(copy.deepcopy(app.meetings))
-                save_q.put(None)
-                writer = getattr(app, "_save_meetings_thread", None)
-                if writer is not None:
-                    writer.join(timeout=2.0)
-            else:
-                save_meetings(app.meetings)
-        except Exception:
-            try:
-                save_meetings(app.meetings)
-            except Exception:
-                pass
+            app.commit_shown_meeting()
+        except Exception as e:
+            diag("commit_on_close_failed", error=str(e))
+        save_settings(app.settings)  # the sensitivity slider saves with a delay
+        _queue_meetings_save(app)
+        app._save_meetings_queue.put(None)
+        app._save_meetings_thread.join(timeout=5.0)
         try:
             app.stop_event.set()
         except Exception:

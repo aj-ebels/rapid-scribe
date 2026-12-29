@@ -5,14 +5,11 @@ Uses same app-data directory as settings/prompts when frozen; project root in de
 import json
 import os
 import sys
-import threading
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .diagnostic import write as diag
-
-_save_lock = threading.Lock()  # the UI thread and the background writer both save
 
 _BASE = Path(__file__).resolve().parent.parent
 
@@ -96,13 +93,17 @@ def load_meetings(on_unreadable=None):
         if on_unreadable is not None:
             on_unreadable(backup)
         return []
-    # Sort by updated_at desc (most recent first)
     meetings = [m for m in meetings if isinstance(m, dict) and m.get("id")]
     for m in meetings:
         # Backfill meeting_date for older records; prefer created_at's calendar date.
         m["meeting_date"] = _normalize_meeting_date(m.get("meeting_date"), fallback=m.get("created_at"))
-    meetings.sort(key=lambda m: m.get("updated_at") or m.get("created_at") or "", reverse=True)
+    sort_meetings(meetings)
     return meetings
+
+
+def sort_meetings(meetings):
+    """Most recently updated first, in place."""
+    meetings.sort(key=lambda m: m.get("updated_at") or m.get("created_at") or "", reverse=True)
 
 
 def save_meetings(meetings):
@@ -110,12 +111,11 @@ def save_meetings(meetings):
     path = _get_meetings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    with _save_lock:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"meetings": meetings}, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"meetings": meetings}, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def create_meeting(meeting_name="New Meeting"):
