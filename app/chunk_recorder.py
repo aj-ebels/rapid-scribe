@@ -1,11 +1,7 @@
 """
-Sliding-window recorder: accumulates stereo audio (L=mic, R=loopback) into chunks,
-saves each as a mono WAV at ASR sample rate (16 kHz), then invokes callback with path.
-
-Supports two chunking modes:
-- Fixed: emit every chunk_duration_sec seconds (sliding window; remainder kept).
-- Pause-based: emit when min chunk length is met and the speech detector has heard
-  silence_duration_sec of non-speech, or when max chunk length is reached.
+Meeting recorder: accumulates stereo audio (L=mic, R=loopback), cuts it into chunks at pauses in
+speech (or at the maximum chunk length), saves each as a mono WAV at ASR sample rate (16 kHz),
+then invokes a callback with the path.
 Every chunk is written; the transcription worker decides whether it holds speech.
 """
 
@@ -34,92 +30,51 @@ def _rms32(samples: np.ndarray) -> float:
 
 class ChunkRecorder:
     """
-    Receives stereo blocks (L=mic, R=loopback). In fixed mode: accumulates
-    chunk_duration_sec seconds per chunk (sliding window). In pause mode: accumulates
-    until a PauseSplitter over the mono downmix says to cut. Writes mono WAV at
-    asr_sample_rate and invokes on_chunk_ready(path, rms).
+    Receives stereo blocks (L=mic, R=loopback) and accumulates them until the splitter, fed the
+    mono downmix, says to cut. Writes mono WAV at asr_sample_rate and invokes on_chunk_ready(path, rms).
     """
 
     def __init__(
         self,
         sample_rate: int,
-        chunk_duration_sec: float = 5.0,
+        splitter: PauseSplitter,
         asr_sample_rate: int = 16000,
         temp_dir: str = None,
         on_chunk_ready=None,
-        *,
-        use_silence_chunking: bool = False,
-        min_chunk_sec: float = 1.5,
-        max_chunk_sec: float = 8.0,
-        silence_duration_sec: float = 0.5,
     ):
         self.sample_rate = sample_rate
         self.asr_sample_rate = asr_sample_rate
         self.temp_dir = temp_dir or os.path.join(os.environ.get("TEMP", tempfile.gettempdir()), "MeetingsChunks")
         self.on_chunk_ready = on_chunk_ready
+        self._splitter = splitter
         self._buffer = []
-        self._buffer_frames = 0
         self._lock = threading.Lock()
         _ensure_dir(self.temp_dir)
-        self._splitter = None
-        if use_silence_chunking:
-            self._splitter = PauseSplitter(min_chunk_sec, max_chunk_sec, silence_duration_sec)
-        else:
-            self.chunk_frames = int(sample_rate * chunk_duration_sec)
 
     def push_stereo(self, stereo_frames: np.ndarray):
         """Accept a block of stereo (frames x 2). When chunk condition is met, write WAV and callback."""
         if stereo_frames is None or stereo_frames.size == 0:
             return
-        pending = None
+        block = np.asarray(stereo_frames, dtype=np.float32)
+        mono = np.mean(block, axis=1) if block.ndim == 2 else block.reshape(-1)
+        chunk = None
         with self._lock:
             self._buffer.append(stereo_frames)
-            self._buffer_frames += len(stereo_frames)
+            if self._splitter.push(to_16k(mono, self.sample_rate)):
+                chunk = self._take_buffer_locked()
+        if chunk is not None:
+            self._write_chunk(chunk)
 
-            if self._splitter is not None:
-                block = np.asarray(stereo_frames, dtype=np.float32)
-                mono = np.mean(block, axis=1) if block.ndim == 2 else block.reshape(-1)
-                if self._splitter.push(to_16k(mono, self.sample_rate)):
-                    pending = self._flush_full_buffer_locked()
-            else:
-                if self._buffer_frames >= self.chunk_frames:
-                    pending = self._flush_fixed_chunk_locked()
-        if pending is not None:
-            to_write, remainder_frames, pad_to_fixed = pending
-            self._write_chunk(to_write, remainder_frames, pad_to_fixed=pad_to_fixed)
-
-    def _flush_full_buffer_locked(self):
-        """Emit the entire buffer as one chunk (pause or max length reached)."""
-        if self._buffer_frames == 0:
+    def _take_buffer_locked(self):
+        """Return everything accumulated so far as one array and start over; None when empty."""
+        if not self._buffer:
             return None
-        concatenated = np.concatenate(self._buffer, axis=0)
+        chunk = np.concatenate(self._buffer, axis=0)
         self._buffer.clear()
-        self._buffer_frames = 0
-        return concatenated, 0, False
+        return chunk
 
-    def _flush_fixed_chunk_locked(self):
-        """Emit exactly chunk_frames; keep remainder (fixed-duration mode)."""
-        if self._buffer_frames == 0:
-            return None
-        concatenated = np.concatenate(self._buffer, axis=0)
-        to_write = concatenated[: self.chunk_frames]
-        remainder = concatenated[self.chunk_frames:]
-        remainder_frames = len(remainder)
-        if len(remainder) > 0:
-            self._buffer = [remainder]
-            self._buffer_frames = remainder_frames
-        else:
-            self._buffer.clear()
-            self._buffer_frames = 0
-        return to_write, remainder_frames, True
-
-    def _write_chunk(self, to_write: np.ndarray, remainder_frames: int, pad_to_fixed: bool = False):
-        """Convert to_write (stereo) to mono, optionally pad, resample, write WAV, invoke callback."""
-        if len(to_write) == 0:
-            return
-        if pad_to_fixed and len(to_write) < self.chunk_frames:
-            pad = np.zeros((self.chunk_frames - len(to_write), 2), dtype=np.float32)
-            to_write = np.concatenate([to_write, pad], axis=0)
+    def _write_chunk(self, to_write: np.ndarray):
+        """Convert to_write (stereo) to mono, resample, write WAV, invoke callback."""
         mic_rms = loop_rms = None
         # Adaptive downmix: when one side dominates, preserve the stronger source.
         if to_write.ndim == 2 and to_write.shape[1] >= 2:
@@ -158,7 +113,6 @@ class ChunkRecorder:
             written_frames=len(to_write),
             mic_rms=round(mic_rms, 6) if mic_rms is not None else None,
             loop_rms=round(loop_rms, 6) if loop_rms is not None else None,
-            remainder_frames=remainder_frames,
         )
         cb = self.on_chunk_ready
         if cb is not None:
@@ -171,13 +125,7 @@ class ChunkRecorder:
 
     def flush(self):
         """Flush any remaining buffer as a final chunk."""
-        pending = None
         with self._lock:
-            if self._buffer_frames > 0:
-                if self._splitter is not None:
-                    pending = self._flush_full_buffer_locked()
-                else:
-                    pending = self._flush_fixed_chunk_locked()
-        if pending is not None:
-            to_write, remainder_frames, pad_to_fixed = pending
-            self._write_chunk(to_write, remainder_frames, pad_to_fixed=pad_to_fixed)
+            chunk = self._take_buffer_locked()
+        if chunk is not None:
+            self._write_chunk(chunk)

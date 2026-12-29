@@ -5,8 +5,9 @@ Manual transcription accuracy comparison.
 Workflow
 --------
 1. Edit app/dev_config.py for the combination you want to test:
-       CHUNKING_MODE  = "fixed"   # or "vad"
+       VAD_MAX_CHUNK_SEC = 25.0   # chunk length limits
        LEVELING_ENABLED = True    # or False
+   (To compare fixed-length windows, use scripts/run_vad_scenarios.py.)
 
 2. Open the app, speak the script in fixtures/manual_eval/reference.txt, stop recording.
 
@@ -14,13 +15,11 @@ Workflow
 
 4. Create a new .txt file in fixtures/manual_eval/results/ and paste.
    Name it to describe the config, e.g.:
-       fixed_leveled.txt
-       fixed_noleveler.txt
-       vad_leveled.txt
-       vad_noleveler.txt
+       vad25_leveled.txt
+       vad25_noleveler.txt
 
    Optional metadata header (lines starting with #, must be at the top):
-       # config: CHUNKING_MODE=fixed LEVELING_ENABLED=True
+       # config: VAD_MAX_CHUNK_SEC=25 LEVELING_ENABLED=True
        # date: 2026-04-09
        # notes: quiet room, Surface mic
 

@@ -5,6 +5,7 @@ from scipy.io import wavfile
 from scipy.signal import resample_poly
 
 from app.chunk_recorder import ChunkRecorder
+from app.speech_detector import PauseSplitter
 from speech_samples import speech
 
 
@@ -16,7 +17,7 @@ def test_chunks_fall_between_min_and_max_and_keep_all_audio(tmp_path, speech_rms
     rec = ChunkRecorder(
         sample_rate=48000, asr_sample_rate=16000, temp_dir=str(tmp_path),
         on_chunk_ready=lambda path, rms: written.append(path),
-        use_silence_chunking=True, min_chunk_sec=min_sec, max_chunk_sec=max_sec, silence_duration_sec=0.5,
+        splitter=PauseSplitter(min_sec, max_sec, 0.5),
     )
     for i in range(0, len(mic), 4096):
         block = mic[i:i + 4096]

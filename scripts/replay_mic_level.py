@@ -32,7 +32,7 @@ sys.path.insert(0, str(_ROOT))
 
 from app import dev_config  # noqa: E402
 from app.audio_leveler import AudioLeveler, build_leveler_config  # noqa: E402
-from app.capture import FRAMES_PER_READ_MEETING, MIXER_GAIN_MEETING  # noqa: E402
+from app.capture import FRAMES_PER_READ_MEETING, MIXER_GAIN_MEETING, pause_splitter  # noqa: E402
 from app.chunk_recorder import ChunkRecorder  # noqa: E402
 from app.settings import load_settings  # noqa: E402
 from app.speech_detector import speech_seconds  # noqa: E402
@@ -98,10 +98,7 @@ def main(argv=None) -> int:
 
         rec = ChunkRecorder(
             sample_rate=RATE, asr_sample_rate=16000, temp_dir=tmp, on_chunk_ready=on_chunk,
-            use_silence_chunking=True,
-            min_chunk_sec=max(0.5, dev_config.VAD_MIN_CHUNK_SEC),
-            max_chunk_sec=max(dev_config.VAD_MIN_CHUNK_SEC, dev_config.VAD_MAX_CHUNK_SEC),
-            silence_duration_sec=max(0.1, dev_config.VAD_SILENCE_SEC),
+            splitter=pause_splitter(),
         )
         for i in range(0, len(mic), FRAMES_PER_READ_MEETING):
             block = leveler.process(mic[i:i + FRAMES_PER_READ_MEETING], RATE) * MIXER_GAIN_MEETING

@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import customtkinter as ctk
 import sounddevice as sd
-from tkinter import messagebox, filedialog, Canvas, Scrollbar, Toplevel, Label as TkLabel, simpledialog, PhotoImage
+from tkinter import messagebox, filedialog, Canvas, Scrollbar, simpledialog, PhotoImage
 
 try:
     from PIL import Image as PILImage
@@ -46,16 +46,12 @@ from .recording_route import (
     tail_after_show,
     transcript_destination,
 )
-from . import dev_config as _dev_cfg
 from .audio_leveler import build_leveler_config
 from .capture_health import NOTICE_INFO, NOTICE_WARN, capture_notice
 from .devices import list_audio_devices, list_loopback_devices, get_default_monitor_device, get_effective_audio_device
 from .prompts import load_prompts, add_prompt, update_prompt, delete_prompt, get_prompt_by_id, TRANSCRIPT_PLACEHOLDER, MANUAL_NOTES_PLACEHOLDER
 from .transcription import (
     STANDARD_TRANSCRIPTION_MODEL,
-    get_transcription_model,
-    is_transcription_model_loaded,
-    clear_transcription_model_cache,
     list_installed_transcription_models,
     uninstall_transcription_model,
     download_transcription_model,
@@ -67,7 +63,7 @@ from .capture import (
     capture_worker,
     capture_worker_loopback,
     meeting_chunk_ready,
-    CHUNK_DURATION_SEC,
+    pause_splitter,
     CAPTURE_SAMPLE_RATE_MEETING,
     FRAMES_PER_READ_MEETING,
     MIXER_GAIN_MEETING,
@@ -679,7 +675,7 @@ def _safe_apply_discreet_chrome(app):
 
 
 def update_model_status(app, models_err=None):
-    """Update status bar, Start button, and model status label. Installed = ready (model loads in transcription subprocess when you press Start).
+    """Update status bar and Start button. Installed = ready (model loads in transcription subprocess when you press Start).
     When models_err is (models, err) from a background check, use it to avoid calling list_installed_transcription_models() on the main thread."""
     if models_err is not None:
         models, _err = models_err
@@ -689,18 +685,6 @@ def update_model_status(app, models_err=None):
     # Don't pre-load the model in the main process (avoids GIL freeze). Transcription subprocess loads it when you press Start.
     ready = installed
 
-    if getattr(app, "model_status_var", None) is not None:
-        if not installed:
-            app.model_status_var.set("Transcription model: Not installed — open the Model tab and click \"Download & install\" before recording.")
-            if getattr(app, "model_status_label", None) is not None:
-                try:
-                    app.model_status_label.configure(text_color=getattr(app, "model_status_warning_color", "#f7768e"))
-                except Exception:
-                    pass
-        else:
-            app.model_status_var.set("Transcription model: Ready — you can start recording.")
-            if getattr(app, "model_status_label", None) is not None:
-                app.model_status_label.configure(text_color="gray")
     if getattr(app, "status_var", None) is not None:
         if not installed:
             app.status_var.set("Install the transcription model first (Model tab → Download & install)")
@@ -850,17 +834,6 @@ def start_stop(app):
         app._capturing_status_loud = "Recording loopback & transcribing…"
     elif mode == AUDIO_MODE_MEETING:
         try:
-            use_silence = _dev_cfg.CHUNKING_MODE == "vad"
-            if use_silence:
-                # VAD path: CHUNK_DURATION_SEC is irrelevant; use VAD-specific params.
-                chunk_sec   = None
-                min_sec     = max(0.5, _dev_cfg.VAD_MIN_CHUNK_SEC)
-                max_sec     = max(min_sec, _dev_cfg.VAD_MAX_CHUNK_SEC)
-                silence_sec = max(0.1, _dev_cfg.VAD_SILENCE_SEC)
-            else:
-                # Fixed path: only CHUNK_DURATION_SEC matters; VAD params are irrelevant.
-                chunk_sec   = max(3.0, min(30.0, _dev_cfg.CHUNK_DURATION_SEC))
-                min_sec = max_sec = silence_sec = None
             app.mixer = AudioMixer(
                 sample_rate=CAPTURE_SAMPLE_RATE_MEETING,
                 frames_per_read=FRAMES_PER_READ_MEETING,
@@ -874,21 +847,12 @@ def start_stop(app):
                     pass
             app.mixer.set_level_callback(_push_level)
             app.mixer.start(loopback_device_index=loopback_idx, mic_device_index=mic_idx)
-            _recorder_kwargs = dict(
+            app.recorder = ChunkRecorder(
                 sample_rate=app.mixer.sample_rate,
+                splitter=pause_splitter(),
                 asr_sample_rate=SAMPLE_RATE,
                 on_chunk_ready=lambda wav_path, rms: meeting_chunk_ready(app, wav_path, rms),
-                use_silence_chunking=use_silence,
             )
-            if use_silence:
-                _recorder_kwargs.update(
-                    min_chunk_sec=float(min_sec),
-                    max_chunk_sec=float(max_sec),
-                    silence_duration_sec=float(silence_sec),
-                )
-            else:
-                _recorder_kwargs["chunk_duration_sec"] = float(chunk_sec)
-            app.recorder = ChunkRecorder(**_recorder_kwargs)
             app.mixer.set_stereo_callback(app.recorder.push_stereo)
             app.capture_thread = None
             app.capture_threads = []
@@ -1108,7 +1072,6 @@ def main(splash_window=None):
         "secondary_fg": ("gray70", "gray35"),
         "secondary_hover": ("gray60", "gray45"),
         "textbox_bg": ("gray97", "gray14"),
-        "error_text": ("red", "#f7768e"),
         "prompt_item_bg": ("gray90", "gray22"),
     }
     # Subtle pulsing outline for recording (red) / generating (blue) states (smooth color transition)
@@ -1322,16 +1285,6 @@ def main(splash_window=None):
         try:
             input_devices, _ = list_audio_devices()
             loopback_devices, lb_err = list_loopback_devices()
-            dev_idx, dev_err = get_default_monitor_device()
-            mode = app.settings.get("audio_mode") or AUDIO_MODE_DEFAULT
-            mode_label = {"default": "Default input", "loopback": "Loopback", "meeting": "Meeting (mic + loopback)", "meeting_ffmpeg": "Meeting (mic + loopback)"}.get(mode, "Default input")
-            if dev_err:
-                dev_info = f"Capture: {mode_label} — {dev_err}"
-            elif dev_idx is not None and input_devices:
-                name = next((d["name"] for d in input_devices if d["index"] == dev_idx), f"Device {dev_idx}")
-                dev_info = f"Capture: {mode_label} · Input: {name}"
-            else:
-                dev_info = f"Capture: {mode_label}"
             input_options = ["System Default"] + [f"{d['index']}: {d['name']}" for d in input_devices if d.get("max_input_channels", 0) > 0]
             loopback_options = ["System Default"] + [f"{d['index']}: {d['name']}" for d in loopback_devices]
             if lb_err:
@@ -1353,7 +1306,6 @@ def main(splash_window=None):
             app._devices_result = {
                 "input_options": input_options,
                 "loopback_options": loopback_options,
-                "dev_info": dev_info,
                 "meeting_mic_value": meeting_mic_value,
                 "loopback_value": loopback_value,
             }
@@ -1361,7 +1313,6 @@ def main(splash_window=None):
             app._devices_result = {
                 "input_options": ["System Default"],
                 "loopback_options": ["System Default"],
-                "dev_info": "Capture: — (device list failed)",
                 "meeting_mic_value": "System Default",
                 "loopback_value": "System Default",
             }
@@ -1532,7 +1483,6 @@ def main(splash_window=None):
     app._capture_notice = None
     app.status_var = ctk.StringVar(value="Checking…")
     ctk.CTkLabel(header, textvariable=app.status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left", padx=UI_PAD_LG, pady=UI_PAD)
-    app.model_status_var = ctk.StringVar(value="Transcription model: Checking…")
     # Live input volume indicator (small bar, right of status). Hidden in incognito.
     vol_frame = ctk.CTkFrame(header, fg_color="transparent")
     vol_frame.pack(side="right", padx=(0, UI_PAD), pady=UI_PAD)
@@ -1701,10 +1651,6 @@ def main(splash_window=None):
     install_row.pack(fill="x", padx=UI_PAD_LG, pady=(0, UI_PAD))
     def _do_install_standard_model():
         app.install_model_btn.configure(state="disabled")
-        if getattr(app, "model_status_var", None) is not None:
-            app.model_status_var.set("Transcription model: Downloading… (one-time setup)")
-        if getattr(app, "model_status_label", None) is not None:
-            app.model_status_label.configure(text_color="gray")
         result_holder = []
 
         def worker():
@@ -1718,8 +1664,6 @@ def main(splash_window=None):
             ok, err = result_holder[0]
             app.install_model_btn.configure(state="normal")
             if ok:
-                app.settings["transcription_model"] = STANDARD_TRANSCRIPTION_MODEL
-                save_settings(app.settings)
                 refresh_models_tab()
                 update_model_status(app)
             else:
@@ -1762,8 +1706,6 @@ def main(splash_window=None):
             models, err = list_installed_transcription_models()
         installed_repo_ids = [m["repo_id"] for m in models] if models else []
         standard_installed = STANDARD_TRANSCRIPTION_MODEL in installed_repo_ids
-        app.settings["transcription_model"] = STANDARD_TRANSCRIPTION_MODEL
-        save_settings(app.settings)
         if standard_installed:
             install_card.pack_forget()
             m = next((x for x in models if x["repo_id"] == STANDARD_TRANSCRIPTION_MODEL), None)
@@ -1967,8 +1909,6 @@ def main(splash_window=None):
     app.summary_prompt_var = ctk.StringVar(value=_prompt_names[0])
     app.summary_prompt_menu = ctk.CTkOptionMenu(summary_header, values=_prompt_names, variable=app.summary_prompt_var, width=150, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small))
     app.summary_prompt_menu.pack(side="left", padx=(UI_PAD, 0), pady=4)
-    app.summary_status_var = ctk.StringVar(value="")
-    app.summary_status_lbl = ctk.CTkLabel(summary_header, textvariable=app.summary_status_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), text_color="gray")
 
     app.auto_generate_summary_when_stopping_var = ctk.BooleanVar(value=app.settings.get("auto_generate_summary_when_stopping", False))
     def _on_auto_summary_when_stopping_changed():
@@ -2037,7 +1977,6 @@ def main(splash_window=None):
             app._summary_generating = False
             _clear_summary_pulse(app)
             app.summary_generate_btn.configure(state="normal")
-            app.summary_status_var.set("")
             if ok:
                 meeting = get_meeting_by_id(app.meetings, target_meeting_id)
                 if meeting:
@@ -2057,7 +1996,6 @@ def main(splash_window=None):
     app._do_ai_summary = _do_ai_summary
     app.summary_generate_btn = ctk.CTkButton(summary_header, text="\u27f3", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.body), width=40, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["primary_fg"], hover_color=COLORS["primary_hover"], command=_do_ai_summary)
     app.summary_generate_btn.pack(side="left", padx=(4, 0), pady=4)
-    app.summary_status_lbl.pack(side="left", padx=(UI_PAD, 0), pady=4)
 
     def _export_markdown():
         summary = app.summary_text.get("1.0", "end").strip()
@@ -2141,38 +2079,8 @@ def main(splash_window=None):
     ask_ai_header.grid(row=0, column=3, sticky="ew", padx=(UI_PAD, UI_PAD_LG))
     ctk.CTkLabel(ask_ai_header, text="Ask AI", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.header, weight="bold")).pack(side="left")
     ctk.CTkButton(ask_ai_header, text="Clear", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=50, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=lambda: _ask_ai_clear_chat(app)).pack(side="right", padx=UI_PAD, pady=4)
-    ask_ai_copy_btn = ctk.CTkButton(ask_ai_header, text="\U0001f4cb", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=36, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=lambda: _ask_ai_copy_chat(app))
+    ask_ai_copy_btn = ctk.CTkButton(ask_ai_header, text="Copy", font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small), width=50, height=28, corner_radius=UI_RADIUS, fg_color=COLORS["secondary_fg"], hover_color=COLORS["secondary_hover"], command=lambda: _ask_ai_copy_chat(app))
     ask_ai_copy_btn.pack(side="right", pady=4)
-    _ask_ai_copy_tt = [None, None]  # [tooltip_win, after_id]
-
-    def _ask_ai_show_copy_tooltip(_e=None):
-        if _ask_ai_copy_tt[0] is not None:
-            return
-        def show():
-            if _ask_ai_copy_tt[0] is not None:
-                return
-            tw = Toplevel(root)
-            tw.overrideredirect(True)
-            tw.attributes("-topmost", True)
-            lbl = TkLabel(tw, text="Copy to clipboard", font=(UI_FONT_FAMILY, max(9, F.tiny)), bg="#2b2b2b", fg="#e0e0e0", padx=8, pady=4, relief="flat")
-            lbl.pack()
-            tw.update_idletasks()
-            bx = ask_ai_copy_btn.winfo_rootx()
-            by = ask_ai_copy_btn.winfo_rooty() + ask_ai_copy_btn.winfo_height() + 4
-            tw.geometry(f"+{bx}+{by}")
-            _ask_ai_copy_tt[0] = tw
-        _ask_ai_copy_tt[1] = root.after(400, show)
-
-    def _ask_ai_hide_copy_tooltip(_e=None):
-        if _ask_ai_copy_tt[1] is not None:
-            root.after_cancel(_ask_ai_copy_tt[1])
-            _ask_ai_copy_tt[1] = None
-        if _ask_ai_copy_tt[0] is not None:
-            _ask_ai_copy_tt[0].destroy()
-            _ask_ai_copy_tt[0] = None
-
-    ask_ai_copy_btn.bind("<Enter>", _ask_ai_show_copy_tooltip)
-    ask_ai_copy_btn.bind("<Leave>", _ask_ai_hide_copy_tooltip)
     app.ask_ai_hint_var = ctk.StringVar(value="Ask questions about this meeting.")
     ask_ai_hint_lbl = ctk.CTkLabel(card, textvariable=app.ask_ai_hint_var, font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.tiny), text_color="gray", wraplength=280, anchor="w", justify="left")
     ask_ai_hint_lbl.grid(row=1, column=3, sticky="w", padx=(UI_PAD, UI_PAD_LG), pady=(0, PAD_BELOW_SUBHEADER))
@@ -2230,7 +2138,6 @@ def main(splash_window=None):
             content = (m.get("content") or "").strip()
             if not content:
                 continue
-            wrap_len = 320
             frame = ctk.CTkFrame(app.ask_ai_messages_scroll, fg_color=COLORS["prompt_item_bg"] if role == "assistant" else ("gray85", "gray28"), corner_radius=8, border_width=0)
             frame.pack(fill="x", pady=4)
             frame.grid_columnconfigure(0, weight=1)
@@ -3239,7 +3146,7 @@ def main(splash_window=None):
 
     ctk.CTkLabel(
         settings_card,
-        text="Chunking pathway and noise leveling are developer settings — edit app/dev_config.py and restart to change.",
+        text="Chunk lengths and noise leveling are developer settings — edit app/dev_config.py and restart to change.",
         font=ctk.CTkFont(family=UI_FONT_FAMILY, size=F.small),
         text_color="gray",
         wraplength=520,
@@ -3259,7 +3166,7 @@ def main(splash_window=None):
     app.loopback_device_menu.pack(anchor="w", pady=(0, UI_PAD))
 
     def _populate_devices_ui():
-        """Run on main thread after background device enumeration; update menus and capture info label."""
+        """Run on main thread after background device enumeration; update menus."""
         r = getattr(app, "_devices_result", None)
         if r is None:
             return
@@ -3269,7 +3176,6 @@ def main(splash_window=None):
         app.loopback_device_menu.configure(values=r["loopback_options"])
         if r.get("loopback_value"):
             app.loopback_device_var.set(r["loopback_value"])
-        app.capture_dev_info_var.set(r["dev_info"])
         if app._devices_poll_id is not None:
             try:
                 root.after_cancel(app._devices_poll_id)
@@ -3316,10 +3222,6 @@ def main(splash_window=None):
 
     app.input_sensitivity_slider.configure(command=lambda _v: _apply_settings(app))
 
-    # Keep vars for internal status updates, but hide footer lines in the Transcript page UI.
-    app.capture_dev_info_var = ctk.StringVar(value="Capture: … (loading…)")
-    app.model_status_warning_color = COLORS["error_text"][1]
-    app.model_status_label = None
     # Model status and Record button are updated by _startup_check_done after background check (and optional load).
 
     def _on_app_close():

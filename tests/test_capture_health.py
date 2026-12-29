@@ -272,11 +272,11 @@ def test_reconnect_button_asks_the_mixer(monkeypatch):
 def test_chunk_log_has_separate_mic_and_loopback_levels(monkeypatch, tmp_path):
     lines = []
     monkeypatch.setattr(chunk_recorder, "diag", lambda *p, **kw: lines.append((p[0], kw)))
-    rec = chunk_recorder.ChunkRecorder(sample_rate=16000, asr_sample_rate=16000, chunk_duration_sec=3.0,
+    rec = chunk_recorder.ChunkRecorder(sample_rate=16000, asr_sample_rate=16000, splitter=None,
                                        temp_dir=str(tmp_path))
     stereo = np.zeros((16000 * 3, 2), dtype=np.float32)
     stereo[:, 0] = 0.01
-    rec._write_chunk(stereo, 0)
+    rec._write_chunk(stereo)
     event, kw = lines[-1]
     assert event == "chunk_flushed"
     assert kw["mic_rms"] == 0.01 and kw["loop_rms"] == 0.0

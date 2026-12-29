@@ -36,18 +36,15 @@ AUDIO_MODE_LOOPBACK = "loopback"
 AUDIO_MODE_MEETING = "meeting"
 
 
-def load_settings(default_model=None):
-    """Load settings from JSON. Returns dict with audio_mode, meeting_mic_device, loopback_device_index, transcription_model."""
-    model = default_model or DEFAULT_TRANSCRIPTION_MODEL
+def load_settings():
+    """Load settings from JSON. Returns dict with audio_mode, meeting_mic_device, loopback_device_index and the other keys below."""
     out = {
         "audio_mode": AUDIO_MODE_MEETING,
         "meeting_mic_device": None,
         "loopback_device_index": None,
-        "transcription_model": model,
-        # Chunking pathway, duration, VAD tuning, and leveling on/off are developer toggles
+        # Chunk lengths and leveling on/off are developer toggles
         # in app/dev_config.py. They are not stored in settings.json.
         "input_sensitivity": 0.8,
-        "auto_generate_export_name": True,
         "export_prepend_meeting_date": True,
         "auto_generate_summary_when_stopping": False,
         "auto_save_delay_seconds": 1,
@@ -70,15 +67,12 @@ def load_settings(default_model=None):
             out["audio_mode"] = data.get("audio_mode", out["audio_mode"])
             out["meeting_mic_device"] = data.get("meeting_mic_device")
             out["loopback_device_index"] = data.get("loopback_device_index")
-            out["transcription_model"] = data.get("transcription_model", model) or model
             # chunk_duration_sec / mic_chunking_mode / use_silence_chunking / min_chunk_sec /
             # max_chunk_sec / silence_duration_sec are now in dev_config; ignore old keys.
             # Older files also carry RMS-gate and calibration keys (min_rms_transcribe,
             # agc_*, audio_device_profiles, ...). Speech detection replaced them; they are ignored.
             if "input_sensitivity" in data and isinstance(data["input_sensitivity"], (int, float)):
                 out["input_sensitivity"] = max(0.5, min(3.0, float(data["input_sensitivity"])))
-            if "auto_generate_export_name" in data:
-                out["auto_generate_export_name"] = bool(data["auto_generate_export_name"])
             if "export_prepend_meeting_date" in data:
                 out["export_prepend_meeting_date"] = bool(data["export_prepend_meeting_date"])
             elif "export_prepend_date" in data:
