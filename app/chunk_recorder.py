@@ -12,20 +12,13 @@ import uuid
 import numpy as np
 from scipy.io import wavfile
 from scipy.signal import resample
+from .audio_buffers import rms_level
 from .diagnostic import chunk_id, write as diag
 from .speech_detector import PauseSplitter, to_16k
 
 
 def _ensure_dir(path: str):
     os.makedirs(path, exist_ok=True)
-
-
-def _rms32(samples: np.ndarray) -> float:
-    """Fast RMS for float32 audio buffers."""
-    if samples is None or samples.size == 0:
-        return 0.0
-    buf = np.asarray(samples, dtype=np.float32)
-    return float(np.sqrt(np.mean(buf * buf)))
 
 
 class ChunkRecorder:
@@ -80,8 +73,8 @@ class ChunkRecorder:
         if to_write.ndim == 2 and to_write.shape[1] >= 2:
             mic = to_write[:, 0].astype(np.float32)
             loopback = to_write[:, 1].astype(np.float32)
-            mic_rms = _rms32(mic)
-            loop_rms = _rms32(loopback)
+            mic_rms = rms_level(mic)
+            loop_rms = rms_level(loopback)
             eps = 1e-8
             if mic_rms < eps and loop_rms < eps:
                 mono = 0.5 * (mic + loopback)
@@ -97,7 +90,7 @@ class ChunkRecorder:
         if self.sample_rate != self.asr_sample_rate:
             num_out = int(len(mono) * self.asr_sample_rate / self.sample_rate)
             mono = resample(mono, num_out).astype(np.float32)
-        chunk_rms = _rms32(mono)
+        chunk_rms = rms_level(mono)
         mono_int16 = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
         wav_path = os.path.join(self.temp_dir, f"chunk_{uuid.uuid4().hex}.wav")
         try:

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from app import devices
-from app.audio_mixer_sd import AudioMixerSD, MAX_LOOPBACK_BUF_SAMPLES
+from app.audio_buffers import MAX_LOOPBACK_BUF_SAMPLES, LoopbackBuffer
 
 
 FAKE_DEVICES = [
@@ -69,25 +69,25 @@ def test_default_loopback_errors_without_monitor_source(monkeypatch):
     assert "monitor" in err.lower()
 
 
-def test_mixer_loopback_buffer_is_time_aligned():
-    mixer = AudioMixerSD(sample_rate=48000)
-    mixer._append_loopback_chunk(np.arange(10, dtype=np.float32))
-    mixer._append_loopback_chunk(np.arange(10, 20, dtype=np.float32))
-    out = mixer._consume_loopback_chunk(15)
+def test_loopback_buffer_is_time_aligned():
+    buffer = LoopbackBuffer()
+    buffer.append(np.arange(10, dtype=np.float32))
+    buffer.append(np.arange(10, 20, dtype=np.float32))
+    out = buffer.take(15)
     assert np.array_equal(out, np.arange(15, dtype=np.float32))
     # Underrun pads with silence
-    out = mixer._consume_loopback_chunk(10)
+    out = buffer.take(10)
     assert np.array_equal(out[:5], np.arange(15, 20, dtype=np.float32))
     assert np.all(out[5:] == 0.0)
-    assert mixer._loopback_buffer_samples == 0
+    assert buffer.samples == 0
 
 
-def test_mixer_loopback_buffer_caps_growth():
-    mixer = AudioMixerSD(sample_rate=48000)
+def test_loopback_buffer_caps_growth():
+    buffer = LoopbackBuffer()
     block = np.ones(48000, dtype=np.float32)
     for _ in range(10):
-        mixer._append_loopback_chunk(block)
-    assert mixer._loopback_buffer_samples <= MAX_LOOPBACK_BUF_SAMPLES
+        buffer.append(block)
+    assert buffer.samples <= MAX_LOOPBACK_BUF_SAMPLES
 
 
 def test_loopback_worker_reports_error_when_no_monitor(monkeypatch):

@@ -15,7 +15,6 @@ DEST_WIDGET = "widget"
 DEST_STORE = "store"
 DEST_DROP = "drop"
 
-_PARAGRAPH_GAP_SEC = 6.0
 _STATUS_NAME_MAX = 40
 
 
@@ -64,7 +63,6 @@ def route_transcript_segment(
     recording_transcript: str,
     shown_widget_text: str,
     recording_meeting_exists: bool,
-    paragraph_gap_sec: float = _PARAGRAPH_GAP_SEC,
 ) -> RoutedSegment:
     """Join one batch of ASR items and assign the text to the recording meeting.
 
@@ -81,7 +79,6 @@ def route_transcript_segment(
     combined, new_tail = join_transcription_items(
         items,
         initial_tail=tail if tail is not None else "",
-        paragraph_gap_sec=paragraph_gap_sec,
     )
     if destination == DEST_DROP or not combined:
         kept_tail = (tail or "") if destination == DEST_DROP else (new_tail or "")

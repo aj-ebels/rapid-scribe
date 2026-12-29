@@ -3,23 +3,12 @@ Secure storage for OpenAI API key: per-user app data directory, owner-only file.
 Key is never stored in settings.json or in the app folder.
 """
 import os
-import sys
-from pathlib import Path
 
-
-def _get_app_data_dir():
-    """Return platform-specific app data directory for this app (e.g. for installed users)."""
-    if os.name == "nt":  # Windows
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-    elif sys.platform == "darwin":  # macOS
-        base = str(Path.home() / "Library" / "Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "Meetings"
+from .paths import app_data_dir
 
 
 def _get_key_path():
-    return _get_app_data_dir() / "openai_api_key"
+    return app_data_dir() / "openai_api_key"
 
 
 def get_openai_api_key():

@@ -13,10 +13,10 @@ Output: stereo callback with Left=mic, Right=system audio at the mic sample rate
 import logging
 import threading
 import time
-from collections import deque
 import numpy as np
 import sounddevice as sd
 from scipy.signal import resample
+from .audio_buffers import LoopbackBuffer, rms_level
 from .audio_leveler import AudioLeveler, AudioLevelerConfig
 from .capture_health import CaptureHealth
 from .devices import resolve_loopback_target
@@ -25,8 +25,6 @@ from .pulse_monitor import PulseMonitorStream
 
 log = logging.getLogger(__name__)
 
-# Max loopback buffer: ~5 sec at 48 kHz so we stay time-aligned without unbounded growth
-MAX_LOOPBACK_BUF_SAMPLES = 240000
 STREAM_REOPEN_COOLDOWN_SEC = 2.0
 MIC_ERROR_REOPEN_THRESHOLD = 5
 
@@ -36,14 +34,6 @@ def _to_mono(frames: np.ndarray) -> np.ndarray:
     if frames.ndim > 1 and frames.shape[1] > 1:
         return frames.mean(axis=1).astype(np.float32)
     return np.asarray(frames, dtype=np.float32).reshape(-1)
-
-
-def _rms32(samples: np.ndarray) -> float:
-    """Fast RMS for float32 buffers."""
-    if samples is None or samples.size == 0:
-        return 0.0
-    buf = np.asarray(samples, dtype=np.float32)
-    return float(np.sqrt(np.mean(buf * buf)))
 
 
 class AudioMixerSD:
@@ -80,8 +70,7 @@ class AudioMixerSD:
         self._stereo_callback = None
         self._level_callback = None
         # Time-aligned loopback: samples at loopback sample rate, consumed per block
-        self._loopback_buffer = deque()
-        self._loopback_buffer_samples = 0
+        self._loopback = LoopbackBuffer()
         self._mic_device_index = None
         self._loopback_target = None  # {"backend": "portaudio", "index"} or {"backend": "pulse", "source"}
         self._mic_read_errors = 0
@@ -119,45 +108,6 @@ class AudioMixerSD:
         except Exception as e:
             log.debug("%s stream stop failed: %s", name, e)
 
-    def _append_loopback_chunk(self, chunk: np.ndarray):
-        if chunk is None or chunk.size == 0:
-            return
-        arr = np.asarray(chunk, dtype=np.float32)
-        self._loopback_buffer.append(arr)
-        self._loopback_buffer_samples += arr.size
-        if self._loopback_buffer_samples <= MAX_LOOPBACK_BUF_SAMPLES:
-            return
-        to_drop = self._loopback_buffer_samples - MAX_LOOPBACK_BUF_SAMPLES
-        while to_drop > 0 and self._loopback_buffer:
-            head = self._loopback_buffer[0]
-            if head.size <= to_drop:
-                self._loopback_buffer.popleft()
-                self._loopback_buffer_samples -= head.size
-                to_drop -= head.size
-            else:
-                self._loopback_buffer[0] = head[to_drop:]
-                self._loopback_buffer_samples -= to_drop
-                to_drop = 0
-
-    def _consume_loopback_chunk(self, n_samples: int) -> np.ndarray:
-        if n_samples <= 0:
-            return np.array([], dtype=np.float32)
-        out = np.zeros(n_samples, dtype=np.float32)
-        written = 0
-        while written < n_samples and self._loopback_buffer:
-            head = self._loopback_buffer[0]
-            take = min(head.size, n_samples - written)
-            out[written:written + take] = head[:take]
-            written += take
-            if take >= head.size:
-                self._loopback_buffer.popleft()
-            else:
-                self._loopback_buffer[0] = head[take:]
-            self._loopback_buffer_samples -= take
-        if self._loopback_buffer_samples < 0:
-            self._loopback_buffer_samples = 0
-        return out
-
     def _open_streams(self):
         self._mic_stream = sd.InputStream(
             device=self._mic_device_index,
@@ -194,8 +144,7 @@ class AudioMixerSD:
             self._close_stream(self._mic_stream, "Mic")
             self._close_stream(self._loopback_stream, "Loopback")
             self._open_streams()
-            self._loopback_buffer.clear()
-            self._loopback_buffer_samples = 0
+            self._loopback.clear()
             self._mic_read_errors = 0
             self.health.note_reopen(reason, self._mic_name, self._loopback_name)
             log.warning("Capture streams were reopened (%s).", reason)
@@ -237,7 +186,7 @@ class AudioMixerSD:
                     time.sleep(0.005)
                     continue
                 mic_mono = _to_mono(mic_frames)
-                mic_rms_raw = _rms32(mic_mono)
+                mic_rms_raw = rms_level(mic_mono)
                 mic_mono = self._mic_leveler.process(mic_mono, self._mic_sample_rate)
                 self._mic_read_errors = 0
             except Exception as e:
@@ -265,7 +214,7 @@ class AudioMixerSD:
                     loopback_frames, _overflowed = self._loopback_stream.read(to_read)
                     if loopback_frames is None or len(loopback_frames) == 0:
                         break
-                    self._append_loopback_chunk(_to_mono(loopback_frames))
+                    self._loopback.append(_to_mono(loopback_frames))
             except Exception as e:
                 self.health.note_read_error()
                 log.warning("Loopback read failed: %s", e)
@@ -274,10 +223,10 @@ class AudioMixerSD:
             n_loopback_needed = int(round(n_mic * self._loopback_sample_rate / self._mic_sample_rate))
             if n_loopback_needed <= 0:
                 n_loopback_needed = n_mic
-            loopback_got = min(n_loopback_needed, self._loopback_buffer_samples)
-            loopback_chunk = self._consume_loopback_chunk(n_loopback_needed)
+            loopback_got = min(n_loopback_needed, self._loopback.samples)
+            loopback_chunk = self._loopback.take(n_loopback_needed)
             beat = self.health.observe(
-                mic_rms_raw, _rms32(loopback_chunk), n_loopback_needed, loopback_got, mic_gain_db=self._mic_leveler.gain_db
+                mic_rms_raw, rms_level(loopback_chunk), n_loopback_needed, loopback_got, mic_gain_db=self._mic_leveler.gain_db
             )
             if beat is not None:
                 diag("capture_stats", **beat)
@@ -292,9 +241,9 @@ class AudioMixerSD:
                 level_cb = self._level_callback
             if level_cb is not None:
                 try:
-                    loopback_rms = _rms32(loopback_mono)
+                    loopback_rms = rms_level(loopback_mono)
                     # The meter shows the leveled mic: the level that gets recorded and transcribed.
-                    level_cb(max(_rms32(mic_mono), loopback_rms))
+                    level_cb(max(rms_level(mic_mono), loopback_rms))
                 except Exception as e:
                     log.debug("Level callback failed: %s", e)
 
@@ -411,8 +360,7 @@ class AudioMixerSD:
             self._mic_stream = None
             self._close_stream(self._loopback_stream, "Loopback")
             self._loopback_stream = None
-        self._loopback_buffer.clear()
-        self._loopback_buffer_samples = 0
+        self._loopback.clear()
         self._mic_read_errors = 0
         log.debug("Capture stopped.")
 

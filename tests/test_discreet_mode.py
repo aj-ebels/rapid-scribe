@@ -1,12 +1,5 @@
-"""Unit tests for discreet (incognito) capture-chrome helpers."""
-from app.discreet_mode import (
-    is_discreet,
-    should_refresh_idle_status,
-    status_for_capture_state,
-    volume_meter_visible,
-    STATUS_DISCREET_CAPTURING,
-    STATUS_DISCREET_READY,
-)
+"""Incognito mode and the status line."""
+from app.discreet_mode import STATUS_INSTALL_MODEL, is_discreet, status_text
 from app.settings import load_settings
 
 
@@ -17,36 +10,26 @@ def test_is_discreet_defaults_false():
     assert is_discreet({"discreet_mode": True}) is True
 
 
-def test_volume_meter_hidden_while_incognito_and_shown_when_off():
-    assert volume_meter_visible(None) is True
-    assert volume_meter_visible({}) is True
-    assert volume_meter_visible({"discreet_mode": False}) is True
-    assert volume_meter_visible({"discreet_mode": True}) is False
+def _status(**changes):
+    state = dict(discreet=False, running=False, stopping=False, stopped=False, model_installed=True, capturing="Recording… (Standup)")
+    return status_text(**{**state, **changes})
 
 
-def test_status_matrix():
-    loud_cap = "Recording & transcribing…"
-    loud_ready = "Ready to record & transcribe"
-    off = {"discreet_mode": False}
-    on = {"discreet_mode": True}
-    assert status_for_capture_state(off, running=True, mode_off_capturing=loud_cap, mode_off_ready=loud_ready) == loud_cap
-    assert status_for_capture_state(off, running=False, mode_off_capturing=loud_cap, mode_off_ready=loud_ready) == loud_ready
-    assert status_for_capture_state(on, running=True, mode_off_capturing=loud_cap, mode_off_ready=loud_ready) == STATUS_DISCREET_CAPTURING
-    assert status_for_capture_state(on, running=False, mode_off_capturing=loud_cap, mode_off_ready=loud_ready) == STATUS_DISCREET_READY
-    named = "Recording & transcribing… (Standup)"
-    assert status_for_capture_state(on, running=True, mode_off_capturing=named, mode_off_ready=loud_ready) == STATUS_DISCREET_CAPTURING
+def test_status_line():
+    assert _status() == "Ready to record & transcribe"
+    assert _status(model_installed=False) == STATUS_INSTALL_MODEL
+    assert _status(running=True) == "Recording… (Standup)"
+    assert _status(stopping=True) == "Stopping..."
+    assert _status(stopped=True) == "Stopped"
 
 
-def test_idle_status_keeps_stopped_and_refreshes_ready_copy():
-    assert should_refresh_idle_status("Stopped") is False
-    assert should_refresh_idle_status("Stopping...") is False
-    assert should_refresh_idle_status("Install the transcription model first (Model tab → Download & install)") is False
-    assert should_refresh_idle_status("Checking…") is False
-    assert should_refresh_idle_status("Ready") is True
-    assert should_refresh_idle_status("Ready to record & transcribe") is True
+def test_status_line_is_bland_in_incognito():
+    assert _status(discreet=True) == "Ready"
+    assert _status(discreet=True, running=True) == "On"
+    assert _status(discreet=True, stopping=True) == "Stopping..."
+    assert _status(discreet=True, stopped=True) == "Stopped"
 
 
 def test_load_settings_includes_discreet_mode_default(tmp_path, monkeypatch):
     monkeypatch.setattr("app.settings.SETTINGS_FILE", tmp_path / "settings.json")
-    s = load_settings()
-    assert s.get("discreet_mode") is False
+    assert load_settings()["discreet_mode"] is False

@@ -5,23 +5,11 @@ mic/loopback capture to fail when multiple processes compete for the same device
 """
 import os
 import sys
-from pathlib import Path
+
+from .paths import user_files_dir
 
 # Hold reference so the lock file stays open for the life of the process
 _lock_file = None
-
-
-def _get_lock_dir():
-    """Directory for the lock file; same convention as settings (frozen vs dev)."""
-    if getattr(sys, "frozen", False):
-        if os.name == "nt":
-            base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-        elif sys.platform == "darwin":
-            base = str(Path.home() / "Library" / "Application Support")
-        else:
-            base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-        return Path(base) / "Meetings"
-    return Path(__file__).resolve().parent.parent
 
 
 def acquire_single_instance_lock():
@@ -31,7 +19,7 @@ def acquire_single_instance_lock():
     instance is already running. When True, the lock is held until process exit.
     """
     global _lock_file
-    lock_dir = _get_lock_dir()
+    lock_dir = user_files_dir()
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / "single_instance.lock"
 

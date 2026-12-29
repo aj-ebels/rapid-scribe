@@ -10,7 +10,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-GUI_PATH = Path(__file__).resolve().parents[1] / "app" / "gui.py"
+import pytest
+
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
+UI_FILES = [APP_DIR / "gui.py", *sorted((APP_DIR / "ui").glob("*.py"))]
 
 
 def _kw_str(call: ast.Call, name: str) -> str | None:
@@ -31,8 +34,9 @@ def _is_ctk_label_call(node: ast.AST) -> bool:
     return isinstance(func, ast.Attribute) and func.attr == "CTkLabel"
 
 
-def test_left_anchored_wrapped_labels_set_justify_left():
-    tree = ast.parse(GUI_PATH.read_text(encoding="utf-8"), filename=str(GUI_PATH))
+@pytest.mark.parametrize("path", UI_FILES, ids=lambda p: p.name)
+def test_left_anchored_wrapped_labels_set_justify_left(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     failures: list[str] = []
     for node in ast.walk(tree):
         if not _is_ctk_label_call(node):
@@ -54,8 +58,6 @@ def test_left_anchored_wrapped_labels_set_justify_left():
 def test_ctk_label_defaults_justify_to_center_when_unset():
     """Guard the assumption the gui contract relies on (needs a display)."""
     import os
-
-    import pytest
 
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         pytest.skip("no display for CustomTkinter")

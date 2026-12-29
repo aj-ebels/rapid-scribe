@@ -3,30 +3,11 @@ App settings: JSON file path, audio mode constants, load/save.
 When frozen (built app), use per-user app data so settings are writable (e.g. from Program Files).
 """
 import json
-import os
-import sys
-from pathlib import Path
 
 from .openai_models import FALLBACK_MODEL
+from .paths import user_files_dir
 
-# Project root (parent of app/) for settings.json in dev
-_BASE = Path(__file__).resolve().parent.parent
-
-
-def _get_settings_path():
-    """Path to settings.json; use app data when running as built exe so writes always succeed."""
-    if getattr(sys, "frozen", False):
-        if os.name == "nt":
-            base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-        elif sys.platform == "darwin":
-            base = str(Path.home() / "Library" / "Application Support")
-        else:
-            base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-        return Path(base) / "Meetings" / "settings.json"
-    return _BASE / "settings.json"
-
-
-SETTINGS_FILE = _get_settings_path()
+SETTINGS_FILE = user_files_dir() / "settings.json"
 
 # Default transcription model (Hugging Face repo id)
 DEFAULT_TRANSCRIPTION_MODEL = "istupakov/parakeet-tdt-0.6b-v2-onnx"
@@ -65,6 +46,8 @@ def load_settings():
             data = json.load(f)
         if isinstance(data, dict):
             out["audio_mode"] = data.get("audio_mode", out["audio_mode"])
+            if out["audio_mode"] == "meeting_ffmpeg":  # from an older version
+                out["audio_mode"] = AUDIO_MODE_MEETING
             out["meeting_mic_device"] = data.get("meeting_mic_device")
             out["loopback_device_index"] = data.get("loopback_device_index")
             # chunk_duration_sec / mic_chunking_mode / use_silence_chunking / min_chunk_sec /
