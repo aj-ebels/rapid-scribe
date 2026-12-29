@@ -46,6 +46,8 @@ def load_settings():
             data = json.load(f)
         if isinstance(data, dict):
             out["audio_mode"] = data.get("audio_mode", out["audio_mode"])
+            if out["audio_mode"] == "meeting_ffmpeg":  # from an older version
+                out["audio_mode"] = AUDIO_MODE_MEETING
             out["meeting_mic_device"] = data.get("meeting_mic_device")
             out["loopback_device_index"] = data.get("loopback_device_index")
             # chunk_duration_sec / mic_chunking_mode / use_silence_chunking / min_chunk_sec /

@@ -54,3 +54,8 @@ def build_clipboard_markdown(
     else:
         title = f"# {name}"
     return title + "\n\n" + body
+
+
+def safe_file_name(name: str) -> str:
+    """Replace the characters that a file name cannot have."""
+    return "".join(c if c.isalnum() or c in " ._-" else "-" for c in _clean(name)).strip()

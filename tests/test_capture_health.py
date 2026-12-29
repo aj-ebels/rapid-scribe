@@ -3,8 +3,11 @@ import queue
 
 import numpy as np
 
-from app import capture, capture_health, chunk_recorder, diagnostic, gui
+from fakes import FakeApp
+
+from app import capture, capture_health, chunk_recorder, diagnostic, recording
 from app.capture_health import NOTICE_INFO, NOTICE_WARN, SILENCE_WARN_SEC, CaptureHealth, capture_notice
+from app.ui import header
 
 JABRA = "Echo Cancelling Speakerphone (2- Jabra Speak 750)"
 SURFACE_MIC = "Surface Stereo Microphones (8- SoundWire Audio)"
@@ -196,8 +199,8 @@ class _Frame:
     def configure(self, **kw):
         pass
 
-    def winfo_ismapped(self):
-        return self.mapped
+    def winfo_manager(self):
+        return "pack" if self.mapped else ""
 
     def pack(self, **kw):
         self.mapped = True
@@ -207,13 +210,12 @@ class _Frame:
 
 
 def _app(snap, discreet=False):
-    app = type("App", (), {})()
-    app.running = True
+    app = FakeApp([], shown=None)
     app.settings = {"discreet_mode": discreet}
-    app.mixer = _Mixer(snap)
-    app.capture_notice_frame = _Frame()
-    app.capture_notice_label = _Label()
-    app._header_frame = object()
+    app.header = header.Header.__new__(header.Header)  # without building its widgets
+    app.header.app, app.header.notice, app.header.frame = app, None, object()
+    app.header.notice_frame, app.header.notice_label = _Frame(), _Label()
+    app.recording.mixer = _Mixer(snap)
     return app
 
 
@@ -224,49 +226,49 @@ def _silent_snap(sec):
 
 def test_banner_shows_hides_and_logs_once_per_kind(monkeypatch):
     lines = []
-    monkeypatch.setattr(gui, "diag", lambda *p, **kw: lines.append(p[0]))
+    monkeypatch.setattr(header, "diag", lambda *p, **kw: lines.append(p[0]))
     app = _app(_silent_snap(61))
-    gui.update_capture_notice(app, now=1.0)
-    assert app.capture_notice_frame.mapped
-    assert "No call audio" in app.capture_notice_label.text
+    app.recording.check_health(now=1.0)
+    assert app.header.notice_frame.mapped
+    assert "No call audio" in app.header.notice_label.text
 
-    app.mixer.snap = _silent_snap(130)
-    gui.update_capture_notice(app, now=2.0)
-    assert "2 minutes" in app.capture_notice_label.text
+    app.recording.mixer.snap = _silent_snap(130)
+    app.recording.check_health(now=2.0)
+    assert "2 minutes" in app.header.notice_label.text
     assert lines == ["capture_notice"]
 
-    app.mixer.snap = _silent_snap(0)
-    gui.update_capture_notice(app, now=3.0)
-    assert not app.capture_notice_frame.mapped
+    app.recording.mixer.snap = _silent_snap(0)
+    app.recording.check_health(now=3.0)
+    assert not app.header.notice_frame.mapped
     assert lines == ["capture_notice", "capture_notice_cleared"]
 
 
 def test_banner_is_throttled(monkeypatch):
-    monkeypatch.setattr(gui, "diag", lambda *p, **kw: None)
+    monkeypatch.setattr(header, "diag", lambda *p, **kw: None)
     app = _app(_silent_snap(0))
-    gui.update_capture_notice(app, now=1.0)
-    app.mixer.snap = _silent_snap(61)
-    gui.update_capture_notice(app, now=1.1)
-    assert not app.capture_notice_frame.mapped
-    gui.update_capture_notice(app, now=1.6)
-    assert app.capture_notice_frame.mapped
+    app.recording.check_health(now=1.0)
+    app.recording.mixer.snap = _silent_snap(61)
+    app.recording.check_health(now=1.1)
+    assert not app.header.notice_frame.mapped
+    app.recording.check_health(now=1.6)
+    assert app.header.notice_frame.mapped
 
 
 def test_banner_stays_hidden_in_incognito_but_is_logged(monkeypatch):
     lines = []
-    monkeypatch.setattr(gui, "diag", lambda *p, **kw: lines.append(p[0]))
+    monkeypatch.setattr(header, "diag", lambda *p, **kw: lines.append(p[0]))
     app = _app(_silent_snap(61), discreet=True)
-    gui.update_capture_notice(app, now=1.0)
-    assert not app.capture_notice_frame.mapped
+    app.recording.check_health(now=1.0)
+    assert not app.header.notice_frame.mapped
     assert lines == ["capture_notice"]
 
 
 def test_reconnect_button_asks_the_mixer(monkeypatch):
-    monkeypatch.setattr(gui, "diag", lambda *p, **kw: None)
+    monkeypatch.setattr(recording, "diag", lambda *p, **kw: None)
     app = _app(_silent_snap(61))
-    gui.reconnect_audio(app)
-    assert app.mixer.reconnects == 1
-    assert app.capture_notice_label.text == "Reconnecting audio…"
+    app.recording.reconnect_audio()
+    assert app.recording.mixer.reconnects == 1
+    assert app.header.notice_label.text == "Reconnecting audio…"
 
 
 def test_chunk_log_has_separate_mic_and_loopback_levels(monkeypatch, tmp_path):
@@ -288,10 +290,9 @@ def test_dropped_chunk_is_logged_and_deleted(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "diag", lambda *p, **kw: lines.append(p[0]))
     wav = tmp_path / "chunk_abc.wav"
     wav.write_bytes(b"x")
-    app = type("App", (), {})()
-    app.chunk_queue = queue.Queue(maxsize=1)
-    app.chunk_queue.put("busy")
-    capture.meeting_chunk_ready(app, str(wav), 0.1)
+    chunk_queue = queue.Queue(maxsize=1)
+    chunk_queue.put("busy")
+    capture.meeting_chunk_ready(chunk_queue, str(wav), 0.1)
     assert lines == ["chunk_dropped_queue_full"]
     assert not wav.exists()
 

@@ -285,13 +285,13 @@ def capture_worker_loopback(loopback_device_index, chunk_queue, stop_event, leve
                 pass
 
 
-def meeting_chunk_ready(app, wav_path: str, rms: float = None, wait_sec: float = 0.0):
+def meeting_chunk_ready(chunk_queue, wav_path: str, rms: float = None, wait_sec: float = 0.0):
     """Callback from ChunkRecorder (in-process Meeting mode): queue WAV path and RMS for transcription.
 
     wait_sec is 0 while recording (the audio thread must not block) and longer for the last chunk.
     """
     item = (wav_path, rms) if rms is not None else wav_path
     try:
-        app.chunk_queue.put(item, block=wait_sec > 0, timeout=wait_sec or None)
+        chunk_queue.put(item, block=wait_sec > 0, timeout=wait_sec or None)
     except queue.Full:
         _drop_chunk(wav_path)

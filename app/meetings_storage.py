@@ -2,13 +2,17 @@
 Meeting instances: local JSON storage for meeting name, notes, transcript, summary, timestamps.
 Uses same app-data directory as settings/prompts when frozen; project root in dev.
 """
+import copy
 import json
 import os
+import queue
+import threading
 import uuid
 from datetime import date, datetime, timezone
 
 from .diagnostic import write as diag
 from .paths import user_files_dir
+
 
 def _get_meetings_path():
     return user_files_dir() / "meetings.json"
@@ -98,6 +102,38 @@ def save_meetings(meetings):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+class MeetingsWriter:
+    """Saves meetings on its own thread, so typing does not wait for the disk."""
+
+    def __init__(self):
+        self._queue = queue.Queue()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def save(self, meetings):
+        self._queue.put(copy.deepcopy(meetings))
+
+    def close(self):
+        """Finish what is queued."""
+        self._queue.put(None)
+        self._thread.join(timeout=5.0)
+
+    def _run(self):
+        """Write until None arrives. When several saves are waiting, only the newest is written."""
+        stop = False
+        while not stop:
+            waiting = [self._queue.get()]
+            while not self._queue.empty():
+                waiting.append(self._queue.get())
+            stop = None in waiting
+            snapshots = [w for w in waiting if w is not None]
+            if snapshots:
+                try:
+                    save_meetings(snapshots[-1])
+                except Exception as e:
+                    diag("meetings_save_failed", error=str(e))
 
 
 def create_meeting(meeting_name="New Meeting"):
