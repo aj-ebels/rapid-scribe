@@ -16,7 +16,7 @@
     "corner_radius": 10,
     "border_width": 0,
     "fg_color": ["#3B76FB", "#3B76FB"],
-    "hover_color": ["#2d65e8", "#3B76FB"],
+    "hover_color": ["#2d65e8", "#2d65e8"],
     "border_color": ["#3E454A", "#949A9F"],
     "text_color": ["white", "#E8F5E9"],
     "text_color_disabled": ["gray74", "gray60"]
